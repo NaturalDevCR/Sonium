@@ -7,40 +7,33 @@ Sonium ships as two binaries:
 | `sonium-server` | One machine on the network | Reads audio, hosts the web UI/API, broadcasts streams. |
 | `sonium-client` | Every playback machine | Connects to the server and plays synchronized audio. |
 
-## Prerequisites for Multi-Room Sync
+## Clock Sync Requirements
 
-For **sample-accurate multi-room synchronisation** (multiple clients playing in
-perfect unison), all devices must share a common time reference within ±5 ms.
+Fresh installations and existing configurations that omit `[sync]` use
+`native`. Clients estimate the server's clock from Sonium timing exchanges.
+An external time service is optional for native sync on Linux, macOS, and
+Windows.
 
-### Linux (Server + Client)
+External clock modes are opt-in and require Linux on each host configured to
+use them. Configure and supervise the time service separately from Sonium.
+Use one service on each host to discipline its system clock.
 
-Install **chrony** on every Linux device:
+| Mode | Host requirements |
+| --- | --- |
+| `system` | A time service such as Chrony disciplines the system clock. Sonium verifies the Linux kernel's discipline using a read-only `adjtimex` query. [Linux `adjtimex` manual](https://man7.org/linux/man-pages/man2/adjtimex.2.html) |
+| `ptp_software` | A LinuxPTP `ptp4l` follower on a wired interface uses software timestamps and disciplines the system clock. Sonium uses `pmc` to query the matching, permission-restricted local management socket. [LinuxPTP `ptp4l` manual](https://www.linuxptp.org/documentation/ptp4l/) |
+| `ptp_hardware` | A hardware-timestamping NIC with an accessible PTP hardware clock (`/dev/ptpN`), a hardware-timestamping `ptp4l` follower, and a grandmaster that advertises a valid UTC offset. `phc2sys` disciplines the system clock from the NIC's PHC. [LinuxPTP `phc2sys` manual](https://www.linuxptp.org/documentation/phc2sys/) |
 
-```bash
-sudo apt-get install chrony   # Debian/Ubuntu
-sudo dnf install chrony       # Fedora
-sudo pacman -S chrony         # Arch
-```
+Validate external modes on the intended Linux hosts and network. Wi-Fi,
+routed or VLAN paths, virtual machines, and containers each need separate
+validation. Hardware PTP in a guest or container
+also needs access to the matching NIC capabilities and PHC device. See the
+[LinuxPTP deployment examples](../architecture/sync.md#software-ptp-on-linux)
+for permissions, profile settings, and hardware validation.
 
-Verify sync quality:
-
-```bash
-chronyc tracking
-# Look for "System time" — should be within ±0.005 seconds
-```
-
-### macOS (Client)
-
-macOS uses `sntp` by default. Verify:
-
-```bash
-sntp -s time.apple.com
-```
-
-### Windows (Client)
-
-Windows Time service usually suffices. For better accuracy, install
-[Meinberg NTP](https://www.meinberg.de/english/sw/ntp.htm).
+Clock diagnostics show reference measurements and software playout estimates.
+Use a calibrated simultaneous capture of the physical outputs to measure
+alignment between rooms. [Clock synchronization and playback](../architecture/sync.md#reference-time-and-playback)
 
 ### Time Zone Configuration
 
@@ -102,6 +95,11 @@ without `session_version` migrate to version `0` on a successful startup; users
 must sign in again to obtain versioned tokens. A corrupt or unreadable existing
 account file stops the server and is deliberately not replaced—restore it from
 a known-good backup before retrying.
+
+Existing native deployments can upgrade with their clock settings omitted.
+To adopt an external clock, follow the [clock migration procedure](configuration.md#clock-migration)
+after upgrading. Configure the clock on the server and separately on each
+client that will use it.
 
 The installer also checks an existing `sonium.toml` **before** it downloads,
 replaces binaries, or changes systemd. Phase 1 rejects legacy
@@ -268,5 +266,6 @@ music source -> sonium-server -> LAN -> sonium-client -> speaker
                                       -> sonium-client -> speaker
 ```
 
-Only the server needs the web UI and config file. Each client only needs to know
-how to reach the server, either through mDNS discovery or a server IP address.
+The web UI runs on the server. A native client can connect with mDNS discovery
+or a server IP address. To select an external clock on a CLI client, edit its
+own TOML file. [Clock configuration](configuration.md#clock-synchronization)

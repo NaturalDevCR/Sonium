@@ -13,9 +13,14 @@ pub use client_info::ClientInfo;
 pub use codec_header::CodecHeader;
 pub use error::ErrorMsg;
 pub use group_sync::GroupSync;
-pub use health_report::{jitter_warning_ms, low_buffer_warning_ms, AudioHealthState, HealthReport};
+pub use health_report::{
+    jitter_warning_ms, low_buffer_warning_ms, AudioHealthState, HealthReport,
+    HEALTH_REPORT_TELEMETRY_VERSION,
+};
 pub use hello::Hello;
-pub use server_settings::{EqBand, FilterType, ServerSettings};
+pub use server_settings::{
+    EqBand, FilterType, PresentationClockV1, PtpTimeline, ServerSettings, SYSTEM_CLOCK_VERSION,
+};
 pub use time::TimeMsg;
 pub use wire_chunk::WireChunk;
 

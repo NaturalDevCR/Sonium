@@ -191,6 +191,7 @@ fn hello_full_wire_round_trip() {
         id: "kitchen-pi-1".into(),
         protocol_version: 2,
         udp_port: 0,
+        playback_clock: Some(sonium_common::config::SyncMode::PtpHardware),
     };
     let bytes = wire(&Message::Hello(orig.clone()));
     let (hdr, msg) = parse(&bytes);
@@ -199,6 +200,7 @@ fn hello_full_wire_round_trip() {
     assert_eq!(hdr.payload_size, (bytes.len() - HEADER_SIZE) as u32);
 
     if let Message::Hello(h) = msg {
+        assert_eq!(h.playback_clock, orig.playback_clock);
         assert_eq!(h.hostname, "kitchen-pi");
         assert_eq!(h.id, "kitchen-pi-1");
         assert_eq!(h.protocol_version, 2);
@@ -255,6 +257,10 @@ fn server_settings_json_encoding() {
         observability_enabled: false,
         transport_mode: String::new(),
         server_udp_port: 0,
+        system_clock_version: None,
+        ptp_clock: None,
+        presentation_clock: None,
+        health_report_version: None,
     };
     let (_, msg) = parse(&wire(&Message::ServerSettings(ss)));
 

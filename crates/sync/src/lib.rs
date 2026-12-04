@@ -4,17 +4,26 @@
 //!
 //! ## Key types
 //!
-//! - [`TimeProvider`] — NTP-like offset estimator (200-sample median filter).
-//! - [`time_source::TimeSource`] — trait for pluggable clock backends (NTP today, PTPv2 tomorrow).
+//! - [`TimeProvider`] — native NTP-like offset and drift estimator.
+//! - [`TimeSource`] — server reference readings, scheduling time and diagnostics.
 //! - [`SyncBuffer`] — jitter buffer that releases PCM chunks at their scheduled playout time.
 //! - [`PcmChunk`] — a decoded audio chunk with its playout timestamp.
 
 pub mod buffer;
+pub mod external_clock;
+#[cfg(any(target_os = "linux", test))]
+mod phc;
 pub mod playout_histogram;
+#[cfg(any(target_os = "linux", test))]
+mod ptp;
+pub mod recovery;
+pub mod system_clock;
 pub mod time_provider;
 pub mod time_source;
 
 pub use buffer::{DriftCorrector, PcmChunk, SyncBuffer};
 pub use playout_histogram::PlayoutErrorTracker;
 pub use time_provider::TimeProvider;
-pub use time_source::{NtpTimeSource, TimeSource};
+pub use time_source::{
+    ClockReading, ClockSnapshot, ClockState, NtpTimeSource, PresentationTimestamp, TimeSource,
+};

@@ -254,4 +254,3 @@ WebSocket events: `media_started {media}` and `media_finished {media_id, client_
 `PATCH /api/clients/{id}/latency` semantics (0.1.93+): positive `latency_ms`
 makes the client play earlier (delay = `buffer_ms − latency_ms`), matching
 Snapcast.
-

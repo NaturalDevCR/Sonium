@@ -56,7 +56,7 @@ Message::from_payload()
     │     ▼
     │  Decoder::decode()          Opus → Vec<i16>
     │     │
-    │     │  playout_us = chunk.timestamp - clock_offset + latency_ms
+    │     │  playout_us = chunk.timestamp + configured_delay_us
     │     ▼
     │  SyncBuffer::push(PcmChunk { playout_us, samples })
     │
@@ -83,21 +83,35 @@ rate and overhead.
 
 ## Timestamp precision
 
-Every `WireChunk` carries an absolute playout timestamp in the **server's
-clock** with 1-µs resolution.  The client converts it to local time using:
+Every `WireChunk` carries a media timestamp on the server's presentation
+clock with 1-µs resolution. The stream reader paces raw PCM at its sample
+rate. Consecutive packets keep their scheduled spacing when the source writes
+multiple chunks at once. A longer source gap reanchors the cadence to the
+current presentation time. Raw PCM has no capture timestamps, so producer
+backlog can still add upstream latency.
+
+The client adds its buffering and latency adjustments to construct the
+deadline in the same server clock domain.
 
 ```
-local_playout_us = chunk.timestamp_us - clock_offset_us + latency_offset_us
+playout_us = chunk.timestamp_us + buffer_us + local_latency_us + server_latency_us
+server_scheduling_now_us = local_wall_us + reference_offset_us + group_adjustment_us
 ```
 
-`clock_offset_us` is updated every second by the `TimeProvider` and represents
-the difference between the server clock and the local clock.
+The callback-driven scheduler compares deadlines against the estimated
+DAC time. It discards chunks whose playout windows are over and abandons
+expired tails before resuming scheduled audio after a callback gap.
+The low-latency resampler also clears staged audio when the DAC schedule
+jumps by a processing block. `TimeProvider` estimates the signed reference
+offset from native TCP probes and, in UDP media sessions, from supplemental
+UDP probes. See [Clock Synchronization](./sync.md) for the clock and device
+timing boundaries.
 
 ## Latency budget
 
 | Stage | Typical latency |
 |-------|----------------|
-| Source → server encoder | < 1 ms |
+| Source → server encoder | Producer buffering and packet cadence |
 | Server → network | < 1 ms (LAN) |
 | Network jitter absorbed by buffer | `buffer_ms` (default 1 000 ms) |
 | Decoder | < 0.5 ms |

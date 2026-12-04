@@ -2,6 +2,7 @@
 import { useServerStore } from '@/stores/server';
 import { api, type SystemLogOptions } from '@/lib/api';
 import { ref, onMounted, onUnmounted, computed } from 'vue';
+import ClockSynchronization from '@/components/ClockSynchronization.vue';
 
 const server = useServerStore();
 const logs = ref('');
@@ -130,6 +131,12 @@ async function setObservability(clientId: string, enabled: boolean) {
         </div>
       </div>
     </div>
+
+    <ClockSynchronization>
+      <router-link :to="{ name: 'admin-config' }" class="inline-block text-xs text-cyan-300 hover:underline">
+        Edit clock configuration
+      </router-link>
+    </ClockSynchronization>
 
     <!-- Clients Detail -->
     <section>

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted } from 'vue';
 import { useServerStore } from '@/stores/server';
-import { syncStateFromHealth, type SyncState } from '@/lib/api';
+import { hasPlayoutSamples, syncStateFromHealth, type SyncState } from '@/lib/api';
+import { formatMeasurement } from '@/lib/format';
 import SyncIndicator from '@/components/SyncIndicator.vue';
 
 const store = useServerStore();
@@ -9,83 +10,67 @@ const store = useServerStore();
 onMounted(() => store.init());
 onUnmounted(() => store.stopLiveUpdates());
 
-type Status = 'good' | 'fair' | 'poor' | 'unknown';
+const statusBySyncState = {
+  sync_ok: 'good',
+  sync_degraded: 'fair',
+  sync_unstable: 'poor',
+  sync_unknown: 'unknown',
+} as const satisfies Record<SyncState, string>;
 
-function syncStateToStatus(s: SyncState): Status {
-  if (s === 'sync_ok') return 'good';
-  if (s === 'sync_degraded') return 'fair';
-  return 'poor';
-}
+const clientSync = computed(() => store.connectedClients.map(client => {
+  const report = client.health;
+  const sampled = hasPlayoutSamples(report);
+  const status = statusBySyncState[syncStateFromHealth(report)];
+  const groupError = client.group_id ? report?.group_comparison_error_us : undefined;
+  return {
+    id: client.id,
+    name: client.display_name || client.hostname,
+    groupId: client.group_id,
+    status,
+    groupError,
+    measurements: [
+      { label: 'Network jitter', value: formatMeasurement(report?.jitter_ms, 'ms', 1) },
+      { label: 'Buffer occupancy', value: formatMeasurement(report?.buffer_depth_ms, 'ms') },
+      { label: 'Group target error', value: formatMeasurement(groupError, 'µs') },
+      { label: 'Software playout error p50', value: formatMeasurement(sampled ? report?.playout_error_us_p50 : null, 'µs') },
+      { label: 'Software playout error p95', value: formatMeasurement(sampled ? report?.playout_error_us_p95 : null, 'µs') },
+      { label: 'Software playout error p99', value: formatMeasurement(sampled ? report?.playout_error_us_p99 : null, 'µs') },
+      { label: 'Effective clock mode', value: report?.effective_clock_mode ?? '—' },
+      { label: 'Clock offset', value: formatMeasurement(report?.clock_offset_us, 'µs') },
+      { label: 'Clock uncertainty', value: formatMeasurement(report?.clock_uncertainty_us, 'µs') },
+      { label: 'Audio device drift estimate', value: formatMeasurement(report?.audio_device_drift_ppm, 'ppm', 2) },
+      { label: 'Resampling correction applied', value: formatMeasurement(report?.resample_ratio_ppm_applied, 'ppm') },
+      { label: 'Playout deadline misses', value: formatMeasurement(report?.playout_deadline_misses) },
+      { label: 'Audio callback duration p99', value: formatMeasurement(report?.callback_xrun_us_p99 || null, 'µs') },
+      { label: 'Audio backend output latency', value: formatMeasurement(report?.output_latency_us || null, 'µs') },
+    ],
+  };
+}));
 
-interface PerClient {
-  status: Status;
-  state: SyncState;
-  jitter_ms: number;
-  buffer_ms: number;
-  clock_offset_us: number;
-  group_offset_us: number;
-  total_offset_us: number;
-  sync_error_us: number;
-  playout_p50_us: number;
-  playout_p95_us: number;
-  playout_p99_us: number;
-  callback_p99_us: number;
-  output_latency_us: number;
-  has_data: boolean;
-}
-
-const syncHealth = computed(() => {
-  const h: Record<string, PerClient> = {};
-  for (const c of store.connectedClients) {
-    const r = c.health ?? null;
-    const state = syncStateFromHealth(r);
-    h[c.id] = {
-      status: r ? syncStateToStatus(state) : 'unknown',
-      state,
-      jitter_ms: r?.jitter_ms ?? 0,
-      buffer_ms: r?.buffer_depth_ms ?? 0,
-      clock_offset_us: r?.clock_offset_us ?? 0,
-      group_offset_us: r?.group_offset_us ?? 0,
-      total_offset_us: r?.total_offset_us ?? 0,
-      sync_error_us: r?.sync_error_to_group_us ?? 0,
-      playout_p50_us: r?.playout_error_us_p50 ?? 0,
-      playout_p95_us: r?.playout_error_us_p95 ?? 0,
-      playout_p99_us: r?.playout_error_us_p99 ?? 0,
-      callback_p99_us: r?.callback_xrun_us_p99 ?? 0,
-      output_latency_us: r?.output_latency_us ?? 0,
-      has_data: !!r,
-    };
+const maxGroupError = computed(() => {
+  const groups = new Map<string, { count: number; maxError: number }>();
+  for (const { groupId, groupError } of clientSync.value) {
+    if (groupError == null) continue;
+    const group = groups.get(groupId) ?? { count: 0, maxError: 0 };
+    group.count++;
+    group.maxError = Math.max(group.maxError, Math.abs(groupError));
+    groups.set(groupId, group);
   }
-  return h;
-});
 
-const groupSkewMaxUs = computed(() => {
-  let max = 0;
-  for (const c of store.connectedClients) {
-    const e = Math.abs(syncHealth.value[c.id]?.sync_error_us ?? 0);
-    if (e > max) max = e;
-  }
-  return max;
+  const comparableGroups = [...groups.values()].filter(group => group.count >= 2);
+  return comparableGroups.length ? Math.max(...comparableGroups.map(group => group.maxError)) : null;
 });
 
 const overall = computed(() => {
-  const cc = store.connectedClients;
-  if (!cc.length) return { status: 'unknown' as const, issues: 0, total: 0 };
-  const hs = cc.map(c => syncHealth.value[c.id]?.status ?? 'unknown');
-  const poor = hs.filter(h => h === 'poor').length;
-  const fair = hs.filter(h => h === 'fair').length;
-  if (poor) return { status: 'poor' as const, issues: poor + fair, total: cc.length };
-  if (fair) return { status: 'fair' as const, issues: fair, total: cc.length };
-  if (hs.every(h => h === 'good')) return { status: 'good' as const, issues: 0, total: cc.length };
-  return { status: 'unknown' as const, issues: 0, total: cc.length };
+  const statuses = clientSync.value.map(client => client.status);
+  const total = statuses.length;
+  const poor = statuses.filter(status => status === 'poor').length;
+  const fair = statuses.filter(status => status === 'fair').length;
+  if (poor) return { status: 'poor' as const, issues: poor + fair, total };
+  if (fair) return { status: 'fair' as const, issues: fair, total };
+  if (total && statuses.every(status => status === 'good')) return { status: 'good' as const, issues: 0, total };
+  return { status: 'unknown' as const, issues: 0, total };
 });
-
-function fmtUs(us: number): string {
-  if (!Number.isFinite(us)) return '—';
-  const abs = Math.abs(us);
-  if (abs >= 1000) return (us / 1000).toFixed(2) + ' ms';
-  return us.toFixed(0) + ' µs';
-}
 </script>
 
 <template>
@@ -114,87 +99,45 @@ function fmtUs(us: number): string {
                overall.status === 'poor' ? 'Sync issues detected' : 'Sync status unknown' }}
           </div>
           <div class="text-xs text-slate-500">
-            {{ store.connectedClients.length }} clients · {{ overall.issues }} issues · max group skew {{ fmtUs(groupSkewMaxUs) }}
+            {{ overall.total }} clients · {{ overall.issues }} issues
+          </div>
+          <div v-if="maxGroupError != null" class="text-xs text-slate-400 mt-0.5">
+            Largest software group target error {{ formatMeasurement(maxGroupError, 'µs') }}
           </div>
         </div>
       </div>
       <SyncIndicator :status="overall.status" :issue-count="overall.issues" :total-count="overall.total" />
     </div>
 
-    <!-- Client List -->
-    <div class="space-y-3">
-      <div class="text-[10px] font-bold text-slate-600 uppercase tracking-wider px-1">Client Sync Status</div>
+    <section class="space-y-3">
+      <div class="px-1">
+        <h2 class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Client Sync Status</h2>
+        <p v-if="clientSync.length" class="text-xs text-slate-400 mt-1">
+          Playout and group target errors are software timing estimates. Acoustic alignment requires an audio measurement.
+        </p>
+      </div>
 
-      <div v-if="store.connectedClients.length === 0" class="glass p-10 text-center animate-fade-up">
+      <div v-if="clientSync.length === 0" class="glass p-10 text-center animate-fade-up">
         <span class="mdi mdi-speaker-off text-3xl text-slate-700 block mb-3"></span>
         <p class="text-sm text-slate-500">No clients connected</p>
       </div>
 
-      <div
-        v-for="client in store.connectedClients"
-        :key="client.id"
-        class="glass p-4 animate-fade-up"
-      >
+      <div v-for="client in clientSync" :key="client.id" class="glass p-4 animate-fade-up">
         <div class="flex items-center justify-between gap-3 mb-3">
-          <div class="flex items-center gap-2.5">
-            <span
-              class="w-2 h-2 rounded-full"
-              :class="syncHealth[client.id]?.status === 'good' ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.5)]' :
-                      syncHealth[client.id]?.status === 'fair' ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.5)]' :
-                      syncHealth[client.id]?.status === 'poor' ? 'bg-rose-400 shadow-[0_0_8px_rgba(244,63,94,0.5)]' :
-                      'bg-slate-600'"
-            ></span>
-            <span class="text-sm font-medium text-white">{{ client.hostname }}</span>
-            <span class="text-[10px] text-slate-600 uppercase tracking-wider">{{ syncHealth[client.id]?.state ?? 'unknown' }}</span>
-          </div>
-          <SyncIndicator :status="syncHealth[client.id]?.status ?? 'unknown'" :issue-count="0" :total-count="1" />
+          <h3 class="text-sm font-medium text-white break-words min-w-0">{{ client.name }}</h3>
+          <SyncIndicator
+            :status="client.status"
+            :issue-count="client.status === 'fair' || client.status === 'poor' ? 1 : 0"
+            :total-count="1"
+          />
         </div>
-
-        <div class="grid grid-cols-3 gap-3 pt-3 border-t border-white/[0.04]">
-          <div>
-            <div class="text-[10px] text-slate-600 uppercase tracking-wider mb-1">Jitter</div>
-            <div class="text-sm font-mono font-medium text-slate-200">{{ syncHealth[client.id]?.jitter_ms.toFixed(1) ?? '—' }} <span class="text-slate-600 text-xs">ms</span></div>
+        <dl class="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-3 border-t border-white/[0.04]">
+          <div v-for="measurement in client.measurements" :key="measurement.label" class="min-w-0">
+            <dt class="text-xs text-slate-400">{{ measurement.label }}</dt>
+            <dd class="text-sm font-mono font-medium text-slate-200 break-words">{{ measurement.value }}</dd>
           </div>
-          <div>
-            <div class="text-[10px] text-slate-600 uppercase tracking-wider mb-1">Buffer</div>
-            <div class="text-sm font-mono font-medium text-slate-200">{{ syncHealth[client.id]?.buffer_ms.toFixed(0) ?? '—' }} <span class="text-slate-600 text-xs">ms</span></div>
-          </div>
-          <div>
-            <div class="text-[10px] text-slate-600 uppercase tracking-wider mb-1">Sync error</div>
-            <div class="text-sm font-mono font-medium text-slate-200">{{ fmtUs(syncHealth[client.id]?.sync_error_us ?? 0) }}</div>
-          </div>
-        </div>
-
-        <div class="grid grid-cols-3 gap-3 pt-3 mt-3 border-t border-white/[0.04]">
-          <div>
-            <div class="text-[10px] text-slate-600 uppercase tracking-wider mb-1">Playout p50</div>
-            <div class="text-sm font-mono font-medium text-slate-200">{{ fmtUs(syncHealth[client.id]?.playout_p50_us ?? 0) }}</div>
-          </div>
-          <div>
-            <div class="text-[10px] text-slate-600 uppercase tracking-wider mb-1">Playout p95</div>
-            <div class="text-sm font-mono font-medium text-slate-200">{{ fmtUs(syncHealth[client.id]?.playout_p95_us ?? 0) }}</div>
-          </div>
-          <div>
-            <div class="text-[10px] text-slate-600 uppercase tracking-wider mb-1">Playout p99</div>
-            <div class="text-sm font-mono font-medium text-slate-200">{{ fmtUs(syncHealth[client.id]?.playout_p99_us ?? 0) }}</div>
-          </div>
-        </div>
-
-        <div class="grid grid-cols-3 gap-3 pt-3 mt-3 border-t border-white/[0.04]">
-          <div>
-            <div class="text-[10px] text-slate-600 uppercase tracking-wider mb-1">Clock offset</div>
-            <div class="text-sm font-mono font-medium text-slate-200">{{ fmtUs(syncHealth[client.id]?.clock_offset_us ?? 0) }}</div>
-          </div>
-          <div>
-            <div class="text-[10px] text-slate-600 uppercase tracking-wider mb-1">Callback p99</div>
-            <div class="text-sm font-mono font-medium text-slate-200">{{ fmtUs(syncHealth[client.id]?.callback_p99_us ?? 0) }}</div>
-          </div>
-          <div>
-            <div class="text-[10px] text-slate-600 uppercase tracking-wider mb-1">Output lat</div>
-            <div class="text-sm font-mono font-medium text-slate-200">{{ fmtUs(syncHealth[client.id]?.output_latency_us ?? 0) }}</div>
-          </div>
-        </div>
+        </dl>
       </div>
-    </div>
+    </section>
   </div>
 </template>

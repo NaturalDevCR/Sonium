@@ -25,6 +25,8 @@ adventurous home-lab experiments.
 - Vue web UI with control view, admin dashboard, stream editor, raw config
   editor, users, dependency checks, logs, sync monitor, transport controls, and
   restart prompts.
+- Versioned operating profiles, an admin preview and custom profile editor,
+  and startup rollback for staged profile configuration.
 - Authentication with Argon2 users, durable session-versioned JWT sessions,
   atomic owner-only account storage, and admin/operator/viewer roles.
 - Fail-closed strict configuration: unknown keys and invalid semantic values
@@ -178,10 +180,26 @@ guaranteed.
    - Add richer diagnostics for unavailable clients and stale WebSocket state.
    - Document HACS and manual installation in the main docs site.
 
+## Clock synchronization and operating profiles
+
+1. Native clock interface, synchronization audit, and baseline.
+2. System clock discipline, reference-to-monotonic mapping, and clock health.
+3. Software PTP using external LinuxPTP services.
+4. Hardware PTP and PHC capability verification.
+5. Coordinated recovery, holdover, fallback, mixed-clock groups, and device drift correction.
+6. Clock administration, API, metrics, Sync Monitor, and Home Assistant.
+7. Regression, deployment, and physical audio validation.
+8. [Operating profiles and deployment presets](../getting-started/configuration.md#operating-profiles)
+   with staged configuration, effective-mode reporting, and startup rollback.
+   Validate hardware capabilities and physical latency across each deployment
+   preset before rating it production-ready.
+
+The [multi-clock synchronization plan](../architecture/clock-synchronization-plan.md)
+covers the baseline, compatibility constraints, and preset requirements.
+
 ## Longer-term roadmap
 
 - QUIC DATAGRAM transport for encrypted routed/WAN deployments.
-- PTPv2/hardware timestamp support through the existing `TimeSource` abstraction.
 - Cross-subnet relays and remote-site streaming.
 - TLS/HTTPS and stronger deployment profiles.
 - More source integrations: AirPlay, Spotify Connect, MPD/library workflows,

@@ -2,9 +2,9 @@
 import { ref, computed, watch, onMounted } from 'vue';
 import { useServerStore } from '@/stores/server';
 import { useAuthStore }   from '@/stores/auth';
-import { api, type TransportMode } from '@/lib/api';
+import { api, type Stream, type TransportMode } from '@/lib/api';
 import StreamBadge        from '@/components/StreamBadge.vue';
-import { parse, stringify } from 'smol-toml';
+import { parse, stringify, type TomlTable } from 'smol-toml';
 
 const store = useServerStore();
 const auth  = useAuthStore();
@@ -336,7 +336,17 @@ const restartNotice = ref('');
 const saveBlocking = computed(() => saving.value);
 const isEditMode = ref(false);
 const editIdOriginal = ref('');
+const hasServerProfile = ref(false);
+const profiledStreamIds = ref(new Set<string>());
+const editUsesProfile = computed(() => isEditMode.value && profiledStreamIds.value.has(editIdOriginal.value));
+const streamTiming = computed(() => ({
+  codec: addCodec.value,
+  buffer_ms: addBufferGlobal.value ? undefined : addBufMs.value,
+  chunk_ms: addChunkGlobal.value ? undefined : addChunkMs.value,
+}));
+const originalTiming = ref<typeof streamTiming.value | null>(null);
 const tuningInfo = ref('');
+const tuningLoaded = ref(false);
 const tuningSaving = ref(false);
 const autoBufferEnabled = ref(false);
 const globalBufferMs = ref(1000);
@@ -400,6 +410,7 @@ const canSave = computed(() =>
   !!addId.value.trim()
   && isSourceValid(addType.value.id, addFields.value)
   && !!effectiveSource.value
+  && !editUsesProfile.value
   && !saving.value
 );
 
@@ -554,14 +565,28 @@ function closeDialog() {
   uriOverridden.value = false;
   isEditMode.value = false;
   editIdOriginal.value = '';
+  originalTiming.value = null;
   selectType(sourceTypes[0]);
+}
+
+function readProfileAssignments(config: TomlTable) {
+  hasServerProfile.value = config.profile != null;
+  const streams = Array.isArray(config.streams) ? config.streams : [];
+  profiledStreamIds.value = new Set(streams.flatMap(stream => {
+    if (stream && typeof stream === 'object' && 'profile' in stream && 'id' in stream && typeof stream.id === 'string') {
+      return [stream.id];
+    }
+    return [];
+  }));
 }
 
 async function loadServerTuning() {
   tuningInfo.value = '';
   try {
-    const raw = await api.configRaw().catch(() => '');
-    const cfg: any = raw ? parse(raw) : {};
+    const cfg: any = parse(await api.configRaw({ allowMissing: true }));
+    readProfileAssignments(cfg);
+    tuningLoaded.value = true;
+    if (hasServerProfile.value) return;
     const server = cfg.server || {};
     
     // New nested structure
@@ -593,16 +618,19 @@ async function loadServerTuning() {
       }
     }
   } catch (e) {
+    tuningLoaded.value = false;
     tuningInfo.value = `Could not read global tuning: ${String(e)}`;
   }
 }
 
 async function saveServerTuning() {
+  if (hasServerProfile.value || !tuningLoaded.value || tuningSaving.value) return;
   tuningSaving.value = true;
   tuningInfo.value = '';
   try {
-    const raw = await api.configRaw().catch(() => '');
-    const cfg: any = raw ? parse(raw) : {};
+    const cfg: any = parse(await api.configRaw({ allowMissing: true }));
+    readProfileAssignments(cfg);
+    if (hasServerProfile.value) return;
     if (!cfg.server) cfg.server = {};
     
     // Clean up old flat keys if they exist
@@ -628,7 +656,7 @@ async function saveServerTuning() {
       min_ms:       Math.max(10,   Number(autoBufferMinMs.value || 400)),
       max_ms:       Math.max(100,  Number(autoBufferMaxMs.value || 3000)),
       step_up_ms:   Math.max(10,   Number(autoBufferStepUpMs.value || 120)),
-      step_down_ms: Math.max(1,    Number(autoBufferStepDownMs.value || 40)),
+      step_down_ms: Math.max(0,    Number(autoBufferStepDownMs.value ?? 40)),
       cooldown_ms:  Math.max(1000, Number(autoBufferCooldownMs.value || 8000)),
     };
 
@@ -710,7 +738,7 @@ function applyRistPreset() {
   tuningInfo.value = 'Preset applied: native ARQ/UDP. Reliable UDP with NACK retransmission and FEC. Lower buffer than RTP/UDP thanks to loss recovery.';
 }
 
-function editStream(s: any) {
+function editStream(s: Stream) {
   isEditMode.value = true;
   editIdOriginal.value = s.id;
   addId.value = s.id;
@@ -720,6 +748,7 @@ function editStream(s: any) {
   addChunkMs.value = s.chunk_ms || 20;
   addBufferGlobal.value = !s.buffer_ms_overridden;
   addChunkGlobal.value = !s.chunk_ms_overridden;
+  originalTiming.value = streamTiming.value;
   addIdleEnabled.value = !!s.idle_timeout_ms;
   addIdleMs.value = s.idle_timeout_ms || 3000;
   addSilence.value = !!s.silence_on_idle;
@@ -734,31 +763,44 @@ async function submitAdd() {
   saving.value  = true;
   addInfo.value = '';
   try {
-    const raw = await api.configRaw().catch(() => '');
-    let config: any = parse(raw);
+    const config: any = parse(await api.configRaw({ allowMissing: true }));
+    readProfileAssignments(config);
+    if (editUsesProfile.value) {
+      addInfo.value = 'This stream uses an operating profile.';
+      return;
+    }
     
     if (!config.streams) config.streams = [];
-    
-    const streamData: any = {
+
+    const index = isEditMode.value
+      ? config.streams.findIndex((stream: TomlTable) => stream.id === editIdOriginal.value)
+      : -1;
+    const existing = index >= 0 ? config.streams[index] : null;
+    const streamData: TomlTable = {
+      ...existing,
       id: addId.value.trim(),
       source: effectiveSource.value,
-      codec: addCodec.value,
     };
-    if (!addBufferGlobal.value) streamData.buffer_ms = addBufMs.value;
-    if (!addChunkGlobal.value) streamData.chunk_ms = addChunkMs.value;
+
+    const timing = streamTiming.value;
+    for (const key of ['codec', 'buffer_ms', 'chunk_ms'] as const) {
+      const value = timing[key];
+      if (existing && originalTiming.value?.[key] === value) continue;
+      if (value === undefined) delete streamData[key];
+      else streamData[key] = value;
+    }
+
+    delete streamData.display_name;
+    delete streamData.idle_timeout_ms;
+    delete streamData.silence_on_idle;
     if (addName.value.trim()) streamData.display_name = addName.value.trim();
     if (addIdleEnabled.value) {
       streamData.idle_timeout_ms = addIdleMs.value;
       if (addSilence.value) streamData.silence_on_idle = true;
     }
 
-    if (isEditMode.value) {
-      const idx = config.streams.findIndex((st: any) => st.id === editIdOriginal.value);
-      if (idx !== -1) {
-        config.streams[idx] = streamData;
-      } else {
-        config.streams.push(streamData);
-      }
+    if (index >= 0) {
+      config.streams[index] = streamData;
     } else {
       config.streams.push(streamData);
     }
@@ -827,8 +869,13 @@ async function restartServer() {
       </div>
     </Transition>
 
-    <!-- Stream list -->
-    <div v-if="auth.isAdmin" class="streams-panel p-5 space-y-5">
+    <div v-if="auth.isAdmin && hasServerProfile" class="streams-panel p-5">
+      <h2 class="panel-title">Global latency tuning</h2>
+      <p class="panel-sub">An operating profile supplies the server defaults.</p>
+      <router-link :to="{ name: 'admin-config' }" class="btn-ghost mt-3 inline-flex">Edit in Config</router-link>
+    </div>
+
+    <div v-else-if="auth.isAdmin && tuningLoaded" class="streams-panel p-5 space-y-5">
       <div class="panel-heading">
         <div>
           <h2 class="panel-title">Global latency tuning</h2>
@@ -952,7 +999,7 @@ async function restartServer() {
             </div>
             <div>
               <label class="param-label block mb-1.5">Step down (ms)</label>
-              <input v-model.number="autoBufferStepDownMs" type="number" min="10" max="1000" step="10" class="field field-mono" />
+              <input v-model.number="autoBufferStepDownMs" type="number" min="0" max="1000" step="10" class="field field-mono" />
             </div>
           </div>
         </div>
@@ -968,6 +1015,7 @@ async function restartServer() {
         </button>
       </div>
     </div>
+    <p v-else-if="auth.isAdmin && tuningInfo" class="panel-sub" role="status">{{ tuningInfo }}</p>
 
     <section class="streams-section">
       <div class="section-header">
@@ -1009,7 +1057,14 @@ async function restartServer() {
             <StreamBadge :status="s.status" :codec="s.codec" :recovery="s.recovery" />
           </div>
 
-          <button v-if="auth.isAdmin" @click="editStream(s)"
+          <router-link
+            v-if="auth.isAdmin && profiledStreamIds.has(s.id)"
+            :to="{ name: 'admin-config' }" class="stream-edit-btn" title="Edit profiled stream in Config"
+          >
+            <span class="mdi mdi-code-braces"></span>
+            <span>Edit in Config</span>
+          </router-link>
+          <button v-else-if="auth.isAdmin" @click="editStream(s)"
                   class="stream-edit-btn"
                   title="Edit stream">
             <span class="mdi mdi-pencil-outline"></span>
@@ -1355,6 +1410,7 @@ async function restartServer() {
                 <div v-if="addInfo" class="feedback-box"
                      :class="addInfo.startsWith('✓') ? 'feedback-ok' : 'feedback-err'">
                   {{ addInfo }}
+                  <router-link v-if="editUsesProfile" :to="{ name: 'admin-config' }" class="ml-1 underline">Edit in Config</router-link>
                 </div>
 
               </div>

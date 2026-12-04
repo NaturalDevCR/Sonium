@@ -10,6 +10,7 @@ use crate::metrics;
 #[derive(Clone, Debug)]
 pub struct AudioFrame {
     pub wire_bytes: Bytes,
+    pub epoch: uuid::Uuid,
 }
 
 /// Fan-out hub for a single stream: encodes once, delivers to all sessions.
@@ -42,11 +43,11 @@ impl Broadcaster {
         self.sender.subscribe()
     }
 
-    pub fn publish(&self, wire_bytes: Bytes) {
+    pub fn publish(&self, wire_bytes: Bytes, epoch: uuid::Uuid) {
         metrics::ENCODED_CHUNKS
             .with_label_values(&[&self.stream_id])
             .inc();
-        let _ = self.sender.send(AudioFrame { wire_bytes });
+        let _ = self.sender.send(AudioFrame { wire_bytes, epoch });
     }
 
     pub fn set_codec_header(&self, bytes: Bytes) {

@@ -5,10 +5,14 @@
 
 use lazy_static::lazy_static;
 use prometheus::{
-    register_int_counter, register_int_counter_vec, register_int_gauge, register_int_gauge_vec,
-    IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    core::Collector, register_gauge_vec, register_int_counter, register_int_counter_vec,
+    register_int_gauge, register_int_gauge_vec, Counter, Gauge, GaugeVec, IntCounter,
+    IntCounterVec, IntGauge, IntGaugeVec, Opts,
 };
-use sonium_control::state::{StreamRecovery, StreamStatus};
+use sonium_control::{
+    clock_status::{ClockStatus, ReferenceState},
+    state::{StreamRecovery, StreamStatus},
+};
 use sonium_protocol::messages::{AudioHealthState, HealthReport};
 use std::{collections::HashMap, sync::Mutex};
 
@@ -77,6 +81,31 @@ lazy_static! {
             "sonium_uptime_seconds",
             "Server uptime in seconds"
         )).unwrap();
+
+    static ref CLIENT_CLOCK_UNCERTAINTY_SECONDS: GaugeVec = register_gauge_vec!(
+        "sonium_client_clock_uncertainty_seconds",
+        "Estimated uncertainty of a client's presentation clock mapping",
+        &["client_id", "transport"]
+    ).unwrap();
+    static ref CLIENT_AUDIO_PLAYOUT_ERROR_SECONDS: GaugeVec = register_gauge_vec!(
+        "sonium_audio_playout_error_seconds",
+        "Client P95 estimated software playout error",
+        &["client_id", "transport"]
+    ).unwrap();
+    static ref CLIENT_AUDIO_RESAMPLING_CORRECTION_PPM: GaugeVec = register_gauge_vec!(
+        "sonium_audio_resampling_correction_ppm",
+        "Client applied output/input sample rate correction in ppm",
+        &["client_id", "transport"]
+    ).unwrap();
+    static ref CLIENT_AUDIO_DEVICE_DRIFT_PPM: GaugeVec = register_gauge_vec!(
+        "sonium_audio_device_drift_ppm",
+        "Client audio device rate estimate from output callback timestamps",
+        &["client_id", "transport"]
+    ).unwrap();
+    static ref AUDIO_DEADLINE_MISSES: IntCounter = register_int_counter!(
+        "sonium_audio_deadline_misses_total",
+        "Client chunks whose presentation window elapsed before dequeue"
+    ).unwrap();
 
     /// Client health reports received by transport.
     pub static ref CLIENT_HEALTH_REPORTS: IntCounterVec =
@@ -421,18 +450,63 @@ pub fn update_stream_status(
 
 /// Register a newly admitted session before it can create client metric labels.
 pub fn register_client_session(client_id: &str, generation: u64) {
-    CLIENT_SESSION_GENERATIONS
+    let mut sessions = CLIENT_SESSION_GENERATIONS
         .lock()
-        .expect("client metric session registry lock poisoned")
-        .insert(client_id.into(), generation);
+        .expect("client metric session registry lock poisoned");
+    if sessions
+        .get(client_id)
+        .is_some_and(|current| *current >= generation)
+    {
+        return;
+    }
+    if sessions.insert(client_id.into(), generation).is_some() {
+        remove_client_series(client_id);
+    }
 }
 
 pub fn observe_client_health(
     client_id: &str,
+    generation: u64,
     transport: &str,
     report: &HealthReport,
     state: AudioHealthState,
 ) {
+    let sessions = CLIENT_SESSION_GENERATIONS
+        .lock()
+        .expect("client metric session registry lock poisoned");
+    if sessions.get(client_id) != Some(&generation) {
+        return;
+    }
+    let labels = &[client_id, transport];
+    optional_client_measurement(
+        &CLIENT_CLOCK_UNCERTAINTY_SECONDS,
+        labels,
+        report
+            .clock_uncertainty_us
+            .map(|value| f64::from(value) / 1_000_000.0),
+    );
+    optional_client_measurement(
+        &CLIENT_AUDIO_PLAYOUT_ERROR_SECONDS,
+        labels,
+        (report.playout_sampled == Some(true))
+            .then(|| f64::from(report.playout_error_us_p95) / 1_000_000.0),
+    );
+    optional_client_measurement(
+        &CLIENT_AUDIO_RESAMPLING_CORRECTION_PPM,
+        labels,
+        report
+            .playout_sampled
+            .is_some()
+            .then(|| f64::from(report.resample_ratio_ppm_applied)),
+    );
+    optional_client_measurement(
+        &CLIENT_AUDIO_DEVICE_DRIFT_PPM,
+        labels,
+        report.audio_device_drift_ppm.map(f64::from),
+    );
+    if let Some(misses) = report.playout_deadline_misses {
+        AUDIO_DEADLINE_MISSES.inc_by(u64::from(misses));
+    }
     CLIENT_HEALTH_REPORTS.with_label_values(&[transport]).inc();
     CLIENT_BUFFER_DEPTH_MS
         .with_label_values(&[client_id, transport])
@@ -523,9 +597,23 @@ pub fn observe_client_health(
     }
 }
 
+fn optional_client_measurement(metric: &GaugeVec, labels: &[&str], value: Option<f64>) {
+    if let Some(value) = value {
+        metric.with_label_values(labels).set(value);
+    } else {
+        let _ = metric.remove_label_values(labels);
+    }
+}
+
 /// Mark `transport` as the active mode for `client_id`. Sets the active gauge to 1
 /// for this transport and clears it for any others previously seen.
-pub fn observe_active_transport(client_id: &str, active_transport: &str) {
+pub fn observe_active_transport(client_id: &str, generation: u64, active_transport: &str) {
+    let sessions = CLIENT_SESSION_GENERATIONS
+        .lock()
+        .expect("client metric session registry lock poisoned");
+    if sessions.get(client_id) != Some(&generation) {
+        return;
+    }
     for kind in ["tcp", "rtp_udp", "rist", "arq_udp", "quic_dgram"] {
         let val = if kind == active_transport { 1 } else { 0 };
         CLIENT_TRANSPORT_ACTIVE
@@ -536,8 +624,6 @@ pub fn observe_active_transport(client_id: &str, active_transport: &str) {
 
 /// Remove all per-client Prometheus series when a client disconnects or is evicted.
 pub fn forget_client(client_id: &str, generation: u64) {
-    const TRANSPORTS: [&str; 5] = ["tcp", "rtp_udp", "rist", "arq_udp", "quic_dgram"];
-
     // Keep this mutex through removal. A replacement session must register its
     // generation before creating labels, so it either wins first (and stale
     // cleanup is skipped) or starts only after old labels are removed.
@@ -548,6 +634,11 @@ pub fn forget_client(client_id: &str, generation: u64) {
         return;
     }
     sessions.remove(client_id);
+    remove_client_series(client_id);
+}
+
+fn remove_client_series(client_id: &str) {
+    const TRANSPORTS: [&str; 5] = ["tcp", "rtp_udp", "rist", "arq_udp", "quic_dgram"];
 
     macro_rules! remove_transport_series {
         ($transport:expr, $($metric:ident),+ $(,)?) => {
@@ -586,6 +677,10 @@ pub fn forget_client(client_id: &str, generation: u64) {
             CLIENT_OUTPUT_LATENCY_US,
             CLIENT_ARQ_FEC_RECOVERY_PCT_BP,
             CLIENT_TRANSPORT_ACTIVE,
+            CLIENT_CLOCK_UNCERTAINTY_SECONDS,
+            CLIENT_AUDIO_PLAYOUT_ERROR_SECONDS,
+            CLIENT_AUDIO_RESAMPLING_CORRECTION_PPM,
+            CLIENT_AUDIO_DEVICE_DRIFT_PPM,
         );
         for state in AudioHealthState::ALL {
             let _ =
@@ -605,13 +700,86 @@ pub fn observe_group_skew_max(group: &str, max_abs_us: i64) {
         .set(max_abs_us);
 }
 
-/// Render all registered metrics as Prometheus text format.
+/// Build the reference metrics from a single scrape-time snapshot. Unknown
+/// estimates are omitted and clock generations and identities stay out of labels.
+pub fn gather_with_clock(clock: &ClockStatus) -> String {
+    // Export the process-wide counter even before a client reports a deadline miss.
+    let _ = AUDIO_DEADLINE_MISSES.get();
+    let mut families = prometheus::gather();
+    let data = &clock.measurements;
+    for (name, help, value) in [
+        (
+            "sonium_clock_offset_seconds",
+            "Active provider reference phase offset",
+            data.offset_us.map(|value| value as f64 / 1_000_000.0),
+        ),
+        (
+            "sonium_clock_uncertainty_seconds",
+            "Estimated uncertainty of the active reference clock",
+            data.uncertainty_us.map(|value| value as f64 / 1_000_000.0),
+        ),
+        (
+            "sonium_clock_drift_ppm",
+            "Estimated rate of change in reference offset",
+            data.drift_ppm,
+        ),
+        (
+            "sonium_clock_frequency_correction_ppm",
+            "Linux kernel frequency adjustment",
+            data.frequency_correction_ppm,
+        ),
+        (
+            "sonium_clock_synchronized",
+            "Whether the active external clock is synchronized",
+            Some(f64::from(clock.state == ReferenceState::Synchronized)),
+        ),
+        (
+            "sonium_clock_holdover_seconds",
+            "Age of last accepted reference evidence during holdover",
+            Some(data.holdover_ms.unwrap_or(0) as f64 / 1_000.0),
+        ),
+        (
+            "sonium_ptp_path_delay_seconds",
+            "PTP path delay from the follower",
+            data.path_delay_ns
+                .map(|value| value as f64 / 1_000_000_000.0),
+        ),
+    ] {
+        if let Some(value) = value {
+            let gauge = Gauge::new(name, help).expect("valid clock gauge descriptor");
+            gauge.set(value);
+            families.extend(gauge.collect());
+        }
+    }
+    for (name, help, value) in [
+        (
+            "sonium_clock_fallback_total",
+            "Clock selections that moved to a lower priority provider",
+            clock.fallback_total,
+        ),
+        (
+            "sonium_clock_discontinuities_total",
+            "Clock discontinuities that retired a presentation generation",
+            clock.discontinuities_total,
+        ),
+    ] {
+        let counter = Counter::new(name, help).expect("valid clock counter descriptor");
+        counter.inc_by(value as f64);
+        families.extend(counter.collect());
+    }
+    render(&families)
+}
+
+#[cfg(test)]
 pub fn gather() -> String {
+    render(&prometheus::gather())
+}
+
+fn render(families: &[prometheus::proto::MetricFamily]) -> String {
     use prometheus::Encoder;
-    let encoder = prometheus::TextEncoder::new();
     let mut buf = Vec::new();
-    encoder
-        .encode(&prometheus::gather(), &mut buf)
+    prometheus::TextEncoder::new()
+        .encode(families, &mut buf)
         .unwrap_or(());
     String::from_utf8(buf).unwrap_or_default()
 }
@@ -620,6 +788,36 @@ pub fn gather() -> String {
 mod tests {
     use super::*;
     use sonium_control::state::{StreamRecovery, StreamStatus};
+
+    #[test]
+    fn clock_metrics_keep_unknown_values_absent_and_convert_precise_units() {
+        use sonium_common::config::{SyncConfig, SyncMode};
+        use sonium_control::clock_status::{ClockStatus, ReferenceMeasurements, ReferenceState};
+
+        assert!(!gather().contains("sonium_clock_uncertainty_seconds"));
+        let mut clock = ClockStatus::from_config(&SyncConfig {
+            mode: SyncMode::PtpHardware,
+            ..Default::default()
+        });
+        clock.activate(SyncMode::PtpHardware, 0);
+        clock.refresh_reference(
+            ReferenceState::Holdover,
+            ReferenceMeasurements {
+                offset_us: Some(-125),
+                uncertainty_us: Some(2_500),
+                path_delay_ns: Some(20_000),
+                holdover_ms: Some(1_500),
+                ..Default::default()
+            },
+            None,
+        );
+        let rendered = gather_with_clock(&clock);
+        assert!(rendered.contains("sonium_clock_offset_seconds -0.000125"));
+        assert!(rendered.contains("sonium_clock_uncertainty_seconds 0.0025"));
+        assert!(rendered.contains("sonium_clock_holdover_seconds 1.5"));
+        assert!(rendered.contains("sonium_clock_synchronized 0"));
+        assert!(!rendered.contains("sonium_clock_drift_ppm"));
+    }
 
     #[test]
     fn recovering_metric_has_distinct_state_and_retry_context() {
@@ -646,8 +844,8 @@ mod tests {
         let report = HealthReport::new(0, 0, 0, 100, 0, 0);
 
         register_client_session(id, 1);
-        observe_client_health(id, "tcp", &report, AudioHealthState::Stable);
-        observe_active_transport(id, "tcp");
+        observe_client_health(id, 1, "tcp", &report, AudioHealthState::Stable);
+        observe_active_transport(id, 1, "tcp");
         assert!(gather().contains(&format!("client_id=\"{id}\"")));
 
         forget_client(id, 1);
@@ -656,18 +854,52 @@ mod tests {
     }
 
     #[test]
+    fn client_timing_metrics_omit_unknown_data_and_ignore_superseded_generations() {
+        let id = "metrics-clock-client";
+        let mut report = HealthReport::new(0, 0, 0, 100, 0, 0);
+        report.clock_uncertainty_us = Some(3_200);
+        report.playout_sampled = Some(true);
+        report.playout_error_us_p95 = 1_250;
+        report.audio_device_drift_ppm = Some(-8);
+        let labels = format!("{{client_id=\"{id}\",transport=\"tcp\"}}");
+
+        register_client_session(id, 10);
+        observe_client_health(id, 10, "tcp", &report, AudioHealthState::Stable);
+        let metrics = gather();
+        assert!(metrics.contains(&format!(
+            "sonium_client_clock_uncertainty_seconds{labels} 0.0032"
+        )));
+        assert!(metrics.contains(&format!(
+            "sonium_audio_playout_error_seconds{labels} 0.00125"
+        )));
+        assert!(metrics.contains(&format!("sonium_audio_device_drift_ppm{labels} -8")));
+
+        register_client_session(id, 11);
+        observe_client_health(id, 10, "tcp", &report, AudioHealthState::Stable);
+        let mut current = HealthReport::new(0, 0, 0, 100, 0, 0);
+        current.playout_sampled = Some(false);
+        observe_client_health(id, 11, "tcp", &current, AudioHealthState::Stable);
+        let metrics = gather();
+        assert!(!metrics.contains(&format!("sonium_client_clock_uncertainty_seconds{labels}")));
+        assert!(!metrics.contains(&format!("sonium_audio_playout_error_seconds{labels}")));
+        assert!(!metrics.contains(&format!("sonium_audio_device_drift_ppm{labels}")));
+        forget_client(id, 11);
+        assert!(!gather().contains(&labels));
+    }
+
+    #[test]
     fn stale_cleanup_does_not_remove_reconnected_client_labels() {
         let id = "metrics-reconnect-race-client";
         let report = HealthReport::new(0, 0, 0, 100, 0, 0);
 
         register_client_session(id, 1);
-        observe_client_health(id, "tcp", &report, AudioHealthState::Stable);
-        observe_active_transport(id, "tcp");
+        observe_client_health(id, 1, "tcp", &report, AudioHealthState::Stable);
+        observe_active_transport(id, 1, "tcp");
         // A reconnect has already created its replacement labels when the old
         // session cleanup finally runs.
         register_client_session(id, 2);
-        observe_client_health(id, "tcp", &report, AudioHealthState::Stable);
-        observe_active_transport(id, "tcp");
+        observe_client_health(id, 2, "tcp", &report, AudioHealthState::Stable);
+        observe_active_transport(id, 2, "tcp");
 
         forget_client(id, 1);
 

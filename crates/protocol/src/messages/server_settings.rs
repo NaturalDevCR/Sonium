@@ -2,6 +2,7 @@
 
 use crate::wire::{WireRead, WireWrite};
 use serde::{Deserialize, Serialize};
+use sonium_common::config::{PtpProfile, PtpTransport, SyncMode};
 use sonium_common::error::Result;
 
 /// Type of biquad filter.
@@ -51,6 +52,33 @@ fn default_true() -> bool {
     true
 }
 
+/// Version of the system-clock contract on the Unix presentation timeline.
+pub const SYSTEM_CLOCK_VERSION: u8 = 1;
+
+/// The verified PTP reference used for a single Unix presentation timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtpTimeline {
+    pub domain: u8,
+    pub profile: PtpProfile,
+    pub transport: PtpTransport,
+    pub grandmaster: String,
+    pub gm_time_base: u16,
+    /// UTC offset advertised by a PTP-timescale GM, or None for explicitly
+    /// UTC-disciplined arbitrary timescale.
+    pub utc_offset: Option<i16>,
+}
+
+/// Initial settings for a negotiated Unix presentation generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresentationClockV1 {
+    pub version: u8,
+    pub generation: String,
+    pub mode: SyncMode,
+    pub group_servo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_ssrc: Option<u32>,
+}
+
 /// Dynamic playback settings pushed by the server to a specific client.
 ///
 /// The server sends this message immediately after accepting a [`super::Hello`]
@@ -86,6 +114,16 @@ pub struct ServerSettings {
     /// Server UDP port for RTP/UDP media delivery (`0` = not available).
     #[serde(default)]
     pub server_udp_port: u16,
+    /// Sent in initial settings by a server with a verified system clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_clock_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptp_clock: Option<PtpTimeline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_clock: Option<PresentationClockV1>,
+    /// Initial server capability to receive extended client health reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_report_version: Option<u8>,
 }
 
 impl Default for ServerSettings {
@@ -101,6 +139,10 @@ impl Default for ServerSettings {
             observability_enabled: false,
             transport_mode: String::new(),
             server_udp_port: 0,
+            system_clock_version: None,
+            ptp_clock: None,
+            presentation_clock: None,
+            health_report_version: None,
         }
     }
 }
@@ -128,6 +170,46 @@ impl ServerSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_clock_contract_is_optional_on_the_wire() {
+        let legacy = ServerSettings::default();
+        assert_eq!(legacy.system_clock_version, None);
+        let decoded = ServerSettings::decode(&legacy.encode()).unwrap();
+        assert_eq!(decoded.system_clock_version, None);
+        let settings = ServerSettings {
+            system_clock_version: Some(SYSTEM_CLOCK_VERSION),
+            ..legacy
+        };
+        let decoded = ServerSettings::decode(&settings.encode()).unwrap();
+        assert_eq!(decoded.system_clock_version, Some(1));
+    }
+
+    #[test]
+    fn optional_ptp_identity_round_trips_in_server_settings() {
+        let settings = ServerSettings {
+            system_clock_version: Some(SYSTEM_CLOCK_VERSION),
+            ptp_clock: Some(PtpTimeline {
+                domain: 7,
+                profile: PtpProfile::Default,
+                transport: PtpTransport::Udp4,
+                grandmaster: "020000.fffe.000002".into(),
+                gm_time_base: 0,
+                utc_offset: Some(37),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            ServerSettings::decode(&settings.encode()).unwrap(),
+            settings
+        );
+        assert_eq!(
+            ServerSettings::decode(&ServerSettings::default().encode())
+                .unwrap()
+                .ptp_clock,
+            None
+        );
+    }
 
     #[test]
     fn default_round_trip() {

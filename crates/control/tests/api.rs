@@ -629,6 +629,164 @@ async fn ws_closes_before_forwarding_events_after_session_revocation() {
     );
 }
 
+#[tokio::test]
+async fn status_exposes_native_clock_to_authenticated_viewers() {
+    let app_state = Arc::new(ServerState::new(
+        Arc::new(EventBus::new()),
+        None,
+        vec![],
+        vec![],
+    ));
+    let (auth, _) = test_auth();
+    auth.create_user("clock-viewer", "test-password", Role::Viewer)
+        .unwrap();
+    let user = auth.authenticate("clock-viewer", "test-password").unwrap();
+    let token = auth.create_token(&user, 1);
+    let app = api::router(app_state).layer(axum::Extension(auth));
+
+    let denied = app
+        .clone()
+        .oneshot(Request::get("/status").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let response = app.oneshot(get("/status", &token)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response.into_body()).await;
+    let clock = &body["clock"];
+    assert_eq!(clock["configured_mode"], "native");
+    assert_eq!(clock["effective_mode"], "native");
+    assert_eq!(clock["state"], "native");
+    assert_eq!(clock["recovery"], "normal");
+    assert_eq!(clock["providers"].as_array().unwrap().len(), 4);
+    assert_eq!(clock["providers"][0]["status"], "available");
+    assert!(clock["uncertainty_us"].is_null());
+}
+
+#[tokio::test]
+async fn client_health_comparison_cannot_follow_an_old_group_revision_or_session() {
+    use sonium_protocol::messages::HealthReport;
+
+    let (app, state, token) = make_app_with_state();
+    let addr = "127.0.0.1:12345".parse().unwrap();
+    let connect = |id| {
+        state
+            .try_client_connected(id, id, "client", "test", "test", addr, 2)
+            .unwrap()
+    };
+    let generation = connect("clock-client");
+    let peer = connect("timing-peer");
+    let group = state.create_group("new group", "default");
+    let mut report = HealthReport::new(0, 0, 0, 100, 0, 0);
+    assert!(state.record_session_health("timing-peer", peer, None, &mut report));
+    let old_revision = state
+        .group_timing_revision("clock-client", generation, "default")
+        .unwrap();
+    report.group_comparison_error_us = Some(0);
+    assert!(state.record_session_health(
+        "clock-client",
+        generation,
+        Some(("default", old_revision)),
+        &mut report
+    ));
+    assert_eq!(report.group_comparison_error_us, Some(0));
+    assert!(state.set_client_group("clock-client", &group));
+    assert!(state.set_client_group("clock-client", "default"));
+
+    // The client has returned to the same group. The old revision remains invalid.
+    assert!(state.record_session_health(
+        "clock-client",
+        generation,
+        Some(("default", old_revision)),
+        &mut report
+    ));
+    assert!(report.group_comparison_error_us.is_none());
+
+    assert!(state.client_disconnected_generation("clock-client", generation));
+    let replacement = connect("clock-client");
+    let revision = state
+        .group_timing_revision("clock-client", replacement, "default")
+        .unwrap();
+    report.group_comparison_error_us = Some(10);
+    assert!(!state.record_session_health(
+        "clock-client",
+        generation,
+        Some(("default", revision)),
+        &mut report
+    ));
+    assert!(state.record_session_health(
+        "clock-client",
+        replacement,
+        Some(("default", revision)),
+        &mut report
+    ));
+    let res = app.oneshot(get("/clients", &token)).await.unwrap();
+    let body = json_body(res.into_body()).await;
+    let client = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "clock-client")
+        .unwrap();
+    assert_eq!(client["health"]["group_comparison_error_us"], 10);
+}
+
+#[test]
+fn deleting_a_group_notifies_live_clients_of_the_new_comparison_group() {
+    use sonium_protocol::messages::HealthReport;
+
+    let state = ServerState::new(Arc::new(EventBus::new()), None, vec![], vec![]);
+    let addr = "127.0.0.1:12345".parse().unwrap();
+    let connect = |id| {
+        state
+            .try_client_connected(id, id, "client", "test", "test", addr, 2)
+            .unwrap()
+    };
+    let generation = connect("clock-client");
+    let peer = connect("timing-peer");
+    let group = state.create_group("to delete", "default");
+    assert!(state.set_client_group("clock-client", &group));
+    assert!(state.set_client_group("timing-peer", &group));
+    let mut report = HealthReport::new(0, 0, 0, 100, 0, 0);
+    assert!(state.record_session_health("timing-peer", peer, None, &mut report));
+    report.group_comparison_error_us = Some(125);
+    let revision = state
+        .group_timing_revision("clock-client", generation, &group)
+        .unwrap();
+    assert!(state.record_session_health(
+        "clock-client",
+        generation,
+        Some((&group, revision)),
+        &mut report
+    ));
+    assert_eq!(report.group_comparison_error_us, Some(125));
+
+    let mut events = state.events().subscribe();
+    assert!(state.delete_group(&group));
+    let mut moved = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let sonium_control::ws::Event::ClientGroupChanged {
+            client_id,
+            group_id,
+        } = event
+        {
+            assert_eq!(group_id, "default");
+            moved.push(client_id);
+        }
+    }
+    moved.sort();
+    assert_eq!(moved, ["clock-client", "timing-peer"]);
+    assert_eq!(
+        state
+            .get_client("clock-client")
+            .unwrap()
+            .health
+            .unwrap()
+            .group_comparison_error_us,
+        None
+    );
+}
+
 // ── One-shot media ────────────────────────────────────────────────────────
 
 #[tokio::test]

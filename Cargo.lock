@@ -4853,6 +4853,7 @@ dependencies = [
  "sonium-transport",
  "thiserror 1.0.69",
  "toml 0.8.2",
+ "toml_edit 0.20.2",
  "tracing",
 ]
 
@@ -4874,6 +4875,7 @@ dependencies = [
  "sha2",
  "sonium-common",
  "sonium-protocol",
+ "sonium-sync",
  "sonium-transport",
  "tempfile",
  "thiserror 1.0.69",
@@ -4936,11 +4938,15 @@ dependencies = [
 name = "sonium-sync"
 version = "0.1.94"
 dependencies = [
+ "anyhow",
+ "libc",
  "parking_lot",
  "rubato",
  "sonium-common",
  "sonium-protocol",
+ "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
 ]
 

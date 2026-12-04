@@ -207,7 +207,8 @@ async fn play(
     let mut pcm_buf = vec![0u8; frame_samples * 2];
     let silence = vec![0i16; frame_samples];
     let mut enc_buf = Vec::new();
-    let mut pacer = Pacer::new(chunk_ms, buffer_ms);
+    let epoch = state.presentation_epoch();
+    let mut pacer = Pacer::new(chunk_ms, buffer_ms).with_epoch(epoch.clone());
 
     let publish = |encoder: &mut Box<dyn sonium_codec::Encoder + Send>,
                    enc_buf: &mut Vec<u8>,
@@ -219,7 +220,8 @@ async fn play(
             .encode(pcm, enc_buf)
             .map_err(|e| anyhow::anyhow!("encode: {e}"))?;
         let chunk = WireChunk::new(Timestamp::from_micros(ts_us), enc_buf.clone());
-        bc.publish(Bytes::from(Message::WireChunk(chunk).encode()));
+        anyhow::ensure!(epoch.is_usable(), "media presentation clock retired");
+        bc.publish(Bytes::from(Message::WireChunk(chunk).encode()), epoch.id);
         Ok(())
     };
 

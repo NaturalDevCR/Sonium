@@ -71,10 +71,12 @@ Also save client and server logs for the same time window.
 Use a fixed stream configuration for every profile in a comparison set:
 
 ```toml
-[server]
+[server.audio]
 buffer_ms = 500
 chunk_ms = 20
-auto_buffer = false
+
+[server.auto_buffer]
+enabled = false
 ```
 
 Recommended first runs:

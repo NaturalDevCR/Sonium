@@ -11,7 +11,7 @@
 
 use crate::wire::{WireRead, WireWrite};
 use serde::{Deserialize, Serialize};
-use sonium_common::error::Result;
+use sonium_common::{config::SyncMode, error::Result};
 
 /// Client hello sent as the first message after establishing a TCP connection.
 ///
@@ -50,6 +50,13 @@ pub struct Hello {
     /// `0` means the client does not support UDP media (TCP only).
     #[serde(rename = "UdpPort", default)]
     pub udp_port: u16,
+    /// Qualified external playback clock for this session, when applicable.
+    #[serde(
+        rename = "PlaybackClock",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub playback_clock: Option<SyncMode>,
 }
 
 impl Hello {
@@ -66,6 +73,7 @@ impl Hello {
             id: id.into(),
             protocol_version: 2,
             udp_port: 0,
+            playback_clock: None,
         }
     }
 
@@ -104,6 +112,7 @@ mod tests {
             id: "unique-id-123".into(),
             protocol_version: 2,
             udp_port: 0,
+            playback_clock: None,
         }
     }
 

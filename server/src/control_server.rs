@@ -1,14 +1,14 @@
 use axum::{
+    extract::State,
     http::{header, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
     Router,
 };
 use rust_embed::RustEmbed;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::{net::TcpListener, sync::mpsc};
 use tracing::info;
 
 use crate::metrics;
@@ -24,34 +24,41 @@ pub async fn run(
     auth: Arc<UserStore>,
     config_path: PathBuf,
     reload_tx: Option<mpsc::Sender<config_api::ReloadRequest>>,
-    addr: SocketAddr,
+    running_profile: config_api::ProfileValues,
+    listener: TcpListener,
 ) -> anyhow::Result<()> {
     let config_state = config_api::ConfigApiState {
         config_path,
         auth: auth.clone(),
         reload_tx,
+        server: Some(state.clone()),
+        running_profile: Some(running_profile),
     };
 
     let app = Router::new()
-        .nest("/api", api::router(state))
+        .nest("/api", api::router(state.clone()))
         .nest("/api", auth_api::router(auth.clone()))
         .nest("/api", config_api::router(config_state))
         .nest("/api", system_api::router(auth.clone()))
         .route("/health", get(|| async { "ok" }))
-        .route("/metrics", get(metrics_handler))
+        .merge(
+            Router::new()
+                .route("/metrics", get(metrics_handler))
+                .with_state(state),
+        )
         .fallback(spa_handler)
         // Make UserStore available as Extension to all nested routers,
         // including the api::router middleware that guards read/write endpoints.
         .layer(axum::Extension(auth));
 
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let addr = listener.local_addr()?;
     info!("Control API + Web UI on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-async fn metrics_handler() -> Response {
-    let body = metrics::gather();
+async fn metrics_handler(State(state): State<Arc<ServerState>>) -> Response {
+    let body = metrics::gather_with_clock(&state.clock_status());
     (
         [(
             header::CONTENT_TYPE,

@@ -25,10 +25,12 @@ use crate::announcements::{
     AnnouncementAdmission, AnnouncementError, AnnouncementIntent, AnnouncementLifecycle,
     AnnouncementLimits, AnnouncementRecord, AnnouncementTransition,
 };
+use crate::clock_status::ClockStatus;
 use crate::media::{MediaSession, PlayMediaRequest};
 use crate::persistence::{PersistedClient, PersistedGroup, PersistedStream, PersistenceStore};
+use crate::presentation_clock::PresentationEpoch;
 use crate::ws::EventBus;
-use sonium_common::config::validate_client_id;
+use sonium_common::config::{validate_client_id, SyncMode};
 use sonium_common::SoniumError;
 use sonium_protocol::messages::{AnnouncementControlV1, EqBand, HealthReport};
 use sonium_transport::TransportMode;
@@ -79,6 +81,8 @@ pub struct ClientInfo {
     /// Monotonic connection identity used to ignore stale session cleanup.
     #[serde(skip)]
     pub session_generation: u64,
+    #[serde(skip)]
+    group_timing_revision: u16,
     /// Optional operator-assigned display name (shown instead of hostname).
     #[serde(default)]
     pub display_name: Option<String>,
@@ -93,6 +97,14 @@ pub struct ClientInfo {
 }
 
 impl ClientInfo {
+    fn assign_group(&mut self, group_id: &str) {
+        self.group_id = group_id.into();
+        self.group_timing_revision = self.group_timing_revision.wrapping_add(1).max(1);
+        if let Some(health) = &mut self.health {
+            health.group_comparison_error_us = None;
+        }
+    }
+
     pub fn is_connected(&self) -> bool {
         self.status == ClientStatus::Connected
     }
@@ -178,6 +190,7 @@ struct TransportState {
     mode: TransportMode,
     /// Server UDP port for RTP media (`0` = not configured).
     server_udp_port: u16,
+    profile_managed: bool,
 }
 
 type StreamStatusHook = dyn Fn(&str, StreamStatus, Option<StreamRecovery>) + Send + Sync + 'static;
@@ -209,6 +222,8 @@ pub struct ServerState {
     transport: parking_lot::Mutex<TransportState>,
     /// IANA timezone identifier for log timestamps and web UI display.
     timezone: parking_lot::RwLock<Option<String>>,
+    presentation: RwLock<Arc<PresentationEpoch>>,
+    clock_status: RwLock<ClockStatus>,
     /// Active one-shot media playbacks and per-client stream overrides.
     media: RwLock<MediaState>,
     /// Channel to the audio server's media worker (set at startup).
@@ -352,6 +367,7 @@ impl ServerState {
                                 connected_at: c.last_seen,
                                 protocol_version: 0,
                                 session_generation: 0,
+                                group_timing_revision: 1,
                                 display_name: c.display_name.clone(),
                                 observability_enabled: c.observability_enabled,
                                 health: None,
@@ -377,11 +393,56 @@ impl ServerState {
             transport: parking_lot::Mutex::new(TransportState {
                 mode: TransportMode::Tcp,
                 server_udp_port: 0,
+                profile_managed: false,
             }),
             timezone: parking_lot::RwLock::new(None),
+            clock_status: RwLock::new(ClockStatus::default()),
+            presentation: RwLock::new(Arc::new(PresentationEpoch::new(
+                SyncMode::Native,
+                SyncMode::Native,
+                None,
+            ))),
             media: RwLock::new(MediaState::default()),
             media_backend: parking_lot::Mutex::new(None),
         }
+    }
+
+    pub fn clock_status(&self) -> ClockStatus {
+        self.clock_status.read().clone()
+    }
+
+    pub fn set_clock_status(&self, status: ClockStatus) {
+        *self.clock_status.write() = status;
+    }
+
+    pub fn presentation_epoch(&self) -> Arc<PresentationEpoch> {
+        self.presentation.read().clone()
+    }
+
+    /// Pin media already admitted to the old generation, and close it before
+    /// broadcasters or new sessions can observe a replacement.
+    pub fn replace_presentation_epoch(&self, next: Arc<PresentationEpoch>) {
+        let mut active = self.presentation.write();
+        let events = self.retire_epoch(&active);
+        *active = next;
+        self.emit_announcement_events(events);
+    }
+
+    pub fn retire_presentation_epoch(&self) {
+        let active = self.presentation.write();
+        self.emit_announcement_events(self.retire_epoch(&active));
+    }
+
+    fn retire_epoch(&self, epoch: &PresentationEpoch) -> SchedulerEvents {
+        if epoch.retire() {
+            self.announcements.lock().cancel_all(epoch.now_us() / 1_000)
+        } else {
+            SchedulerEvents::default()
+        }
+    }
+
+    pub fn presentation_now_ms(&self) -> i64 {
+        self.presentation.read().now_us() / 1_000
     }
 
     /// Register cleanup for client-labelled resources owned by the server binary.
@@ -443,7 +504,7 @@ impl ServerState {
         }
         let group_ids: Vec<String> = groups.keys().cloned().collect();
         drop(groups);
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = self.presentation_now_ms();
         for group_id in group_ids {
             self.reconcile_announcement_group(&group_id, now_ms);
         }
@@ -610,6 +671,7 @@ impl ServerState {
                 connected_at: Utc::now(),
                 protocol_version,
                 session_generation,
+                group_timing_revision: 1,
                 display_name,
                 observability_enabled,
                 health: None,
@@ -643,7 +705,7 @@ impl ServerState {
             }
         }
 
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = self.presentation_now_ms();
         self.reconcile_announcement_group(&info.group_id, now_ms);
         if let Some(evicted) = &evicted {
             if evicted.group_id != info.group_id {
@@ -721,7 +783,7 @@ impl ServerState {
         if let Some(g) = self.groups.write().get_mut(&info.group_id) {
             g.client_ids.retain(|id| id != client_id);
         }
-        self.reconcile_announcement_group(&info.group_id, Utc::now().timestamp_millis());
+        self.reconcile_announcement_group(&info.group_id, self.presentation_now_ms());
         // Emit while reconnects are still excluded so an old ClientDeleted
         // event can never arrive after the replacement ClientConnected event.
         self.events.emit(crate::ws::Event::ClientDeleted {
@@ -830,6 +892,50 @@ impl ServerState {
         }
     }
 
+    /// Refresh telemetry only for the connection that owns this client.
+    pub fn record_session_health(
+        &self,
+        client_id: &str,
+        generation: u64,
+        comparison_group: Option<(&str, u16)>,
+        health: &mut HealthReport,
+    ) -> bool {
+        let mut clients = self.clients.write();
+        let Some(client) = clients
+            .get(client_id)
+            .filter(|client| client.session_generation == generation && client.is_connected())
+        else {
+            return false;
+        };
+        if health.group_comparison_error_us.is_some() {
+            let current = (client.group_id.as_str(), client.group_timing_revision);
+            if comparison_group != Some(current)
+                || clients
+                    .values()
+                    .filter(|peer| {
+                        peer.group_id == current.0
+                            && peer.is_connected()
+                            && (peer.id == client_id || peer.last_clock_offset_ms.is_some())
+                    })
+                    .take(2)
+                    .count()
+                    < 2
+            {
+                health.group_comparison_error_us = None;
+            }
+        }
+        let client = clients
+            .get_mut(client_id)
+            .expect("client exists while locked");
+        client.last_clock_offset_ms = Some(health.latency_ms);
+        client.health = Some(health.clone());
+        self.events.emit(crate::ws::Event::ClientHealth {
+            client_id: client_id.into(),
+            health: health.clone(),
+        });
+        true
+    }
+
     /// Update health metrics for a client and push to UI.
     pub fn set_client_health(&self, client_id: &str, health: HealthReport) -> bool {
         let mut clients = self.clients.write();
@@ -854,6 +960,20 @@ impl ServerState {
         } else {
             false
         }
+    }
+
+    pub fn group_timing_revision(
+        &self,
+        client_id: &str,
+        generation: u64,
+        group_id: &str,
+    ) -> Option<u16> {
+        let clients = self.clients.read();
+        let client = clients.get(client_id)?;
+        (client.group_id == group_id
+            && client.session_generation == generation
+            && client.is_connected())
+        .then_some(client.group_timing_revision)
     }
 
     /// Calculate the median clock offset (µs) for all connected clients in a group.
@@ -914,10 +1034,10 @@ impl ServerState {
                 new_grp.client_ids.push(client_id.into());
             }
         }
-        client.group_id = group_id.into();
+        client.assign_group(group_id);
         drop(clients);
         drop(groups);
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = self.presentation_now_ms();
         self.reconcile_announcement_group(&old_group_id, now_ms);
         self.reconcile_announcement_group(group_id, now_ms);
         self.events.emit(crate::ws::Event::ClientGroupChanged {
@@ -952,34 +1072,35 @@ impl ServerState {
         if group_id == "default" {
             return false;
         }
-        let mut groups = self.groups.write();
         let mut clients = self.clients.write();
+        let mut groups = self.groups.write();
 
-        if let Some(grp) = groups.remove(group_id) {
-            for cid in &grp.client_ids {
-                if let Some(c) = clients.get_mut(cid) {
-                    c.group_id = "default".into();
-                    if let Some(default) = groups.get_mut("default") {
-                        default.client_ids.push(cid.clone());
-                    }
+        let Some(group) = groups.remove(group_id) else {
+            return false;
+        };
+        for cid in &group.client_ids {
+            if let Some(client) = clients.get_mut(cid) {
+                client.assign_group("default");
+                if let Some(default) = groups.get_mut("default") {
+                    default.client_ids.push(cid.clone());
                 }
+                self.events.emit(crate::ws::Event::ClientGroupChanged {
+                    client_id: cid.clone(),
+                    group_id: "default".into(),
+                });
             }
-            self.events.emit(crate::ws::Event::GroupDeleted {
-                group_id: group_id.into(),
-            });
-            let events = self
-                .announcements
-                .lock()
-                .remove_group(group_id, Utc::now().timestamp_millis());
-            self.emit_announcement_events(events);
-            drop(groups);
-            drop(clients);
-            self.reconcile_announcement_group("default", Utc::now().timestamp_millis());
-            self.persist();
-            true
-        } else {
-            false
         }
+        self.events.emit(crate::ws::Event::GroupDeleted {
+            group_id: group_id.into(),
+        });
+        let now_ms = self.presentation_now_ms();
+        let events = self.announcements.lock().remove_group(group_id, now_ms);
+        self.emit_announcement_events(events);
+        drop(groups);
+        drop(clients);
+        self.reconcile_announcement_group("default", self.presentation_now_ms());
+        self.persist();
+        true
     }
 
     /// Rename a group.  Returns `false` if the group is not found.
@@ -1110,13 +1231,39 @@ impl ServerState {
         Ok(admission)
     }
 
+    /// Keep admission and generation retirement ordered so no old deadline
+    /// can survive into the replacement presentation timeline.
+    pub fn admit_announcement_on_presentation(
+        &self,
+        intent: AnnouncementIntent,
+    ) -> Result<AnnouncementAdmission, AnnouncementError> {
+        let groups: Vec<_> = intent
+            .target_groups
+            .iter()
+            .map(|group_id| (group_id, self.announcement_clients_in_group(group_id)))
+            .collect();
+        let epoch = self.presentation.read();
+        let now_ms = epoch
+            .media_now_us()
+            .ok_or(AnnouncementError::ClockUnavailable)?
+            / 1_000;
+        let mut scheduler = self.announcements.lock();
+        for (group_id, clients) in groups {
+            self.emit_announcement_events(scheduler.set_group_clients(group_id, clients, now_ms));
+        }
+        let SchedulerAdmission { admission, events } = scheduler.admit(intent, now_ms)?;
+        drop(scheduler);
+        self.emit_announcement_events(events);
+        Ok(admission)
+    }
+
     pub fn acknowledge_announcement(
         &self,
         id: &str,
         group_id: &str,
         lifecycle: AnnouncementLifecycle,
     ) -> Result<(), AnnouncementError> {
-        self.acknowledge_announcement_at(id, group_id, lifecycle, Utc::now().timestamp_millis())
+        self.acknowledge_announcement_at(id, group_id, lifecycle, self.presentation_now_ms())
     }
 
     pub fn acknowledge_announcement_at(
@@ -1158,10 +1305,11 @@ impl ServerState {
     }
 
     pub fn cancel_announcement(&self, id: &str) -> Result<(), AnnouncementError> {
+        let epoch = self.presentation.read();
         let events = self
             .announcements
             .lock()
-            .cancel(id, Utc::now().timestamp_millis())?;
+            .cancel(id, epoch.now_us() / 1_000)?;
         self.emit_announcement_events(events);
         Ok(())
     }
@@ -1169,6 +1317,13 @@ impl ServerState {
     pub fn expire_announcements(&self, now_ms: i64) {
         let events = self.announcements.lock().tick(now_ms);
         self.emit_announcement_events(events);
+    }
+
+    pub fn expire_presentation_announcements(&self) {
+        let epoch = self.presentation.read();
+        if let Some(now_us) = epoch.media_now_us() {
+            self.expire_announcements(now_us / 1_000);
+        }
     }
 
     pub fn all_announcements(&self) -> Vec<AnnouncementRecord> {
@@ -1494,6 +1649,11 @@ impl ServerState {
         t.server_udp_port = server_udp_port;
     }
 
+    /// Profile-managed media changes require a coordinated restart.
+    pub fn require_transport_restart(&self) {
+        self.transport.lock().profile_managed = true;
+    }
+
     /// Current active transport mode.
     pub fn transport_mode(&self) -> TransportMode {
         self.transport.lock().mode
@@ -1505,9 +1665,14 @@ impl ServerState {
     }
 
     /// Change the active transport mode and broadcast a `TransportModeChanged` event.
-    pub fn set_transport_mode(&self, mode: TransportMode) {
+    pub fn set_transport_mode(&self, mode: TransportMode) -> Result<(), &'static str> {
         let udp_port = {
             let mut t = self.transport.lock();
+            if t.profile_managed && mode != t.mode {
+                return Err(
+                    "operating profiles require staging and restarting to change transport",
+                );
+            }
             t.mode = mode;
             t.server_udp_port
         };
@@ -1515,6 +1680,7 @@ impl ServerState {
             mode: mode.to_string(),
             server_udp_port: udp_port,
         });
+        Ok(())
     }
 }
 
@@ -1609,6 +1775,16 @@ mod tests {
         assert!(s.set_group_stream("default", "default"));
         assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
         assert_eq!(s.media_client_count("m1"), 0);
+    }
+
+    #[test]
+    fn a_running_profile_holds_its_transport_until_restart() {
+        let server = state();
+        server.set_transport_config(TransportMode::RtpUdp, 1712);
+        server.require_transport_restart();
+        assert!(server.set_transport_mode(TransportMode::Tcp).is_err());
+        assert!(server.set_transport_mode(TransportMode::RtpUdp).is_ok());
+        assert_eq!(server.transport_mode(), TransportMode::RtpUdp);
     }
 
     #[test]

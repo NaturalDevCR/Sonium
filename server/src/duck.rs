@@ -452,7 +452,8 @@ impl Mixer {
         let mut published = 0u32;
         // Self-clock used only if the music stream stops mid-announcement.
         let mut chunk_samples = self.fmt.frames_for_ms(20.0) * mix.channels;
-        let mut pacer = Pacer::new(20, self.buffer_ms);
+        let epoch = self.state.presentation_epoch();
+        let mut pacer = Pacer::new(20, self.buffer_ms).with_epoch(epoch.clone());
         let mut synced = false;
 
         loop {
@@ -478,14 +479,15 @@ impl Mixer {
             let stall = Duration::from_millis(u64::from(self.buffer_ms / 2).max(60));
             let (ts, mut pcm) = tokio::select! {
                 biased;
+                _ = epoch.retired() => break,
                 frame = self.base_rx.recv() => match frame {
-                    Ok(frame) => match self.decode(&frame.wire_bytes) {
+                    Ok(frame) if frame.epoch == epoch.id => match self.decode(&frame.wire_bytes) {
                         Some((ts, pcm)) => {
                             if !synced || pcm.len() != chunk_samples {
                                 chunk_samples = pcm.len().max(mix.channels);
                                 let ms = (chunk_samples / mix.channels) as u64 * 1000
                                     / u64::from(self.fmt.rate.max(1));
-                                pacer = Pacer::new(ms.max(1) as u32, self.buffer_ms);
+                                pacer = Pacer::new(ms.max(1) as u32, self.buffer_ms).with_epoch(epoch.clone());
                                 synced = true;
                             }
                             pacer.advance(ts);
@@ -493,7 +495,7 @@ impl Mixer {
                         }
                         None => continue,
                     },
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 // The music stopped: keep the announcement going on its own clock.
@@ -511,7 +513,7 @@ impl Mixer {
             }
             let chunk = WireChunk::new(Timestamp::from_micros(ts), enc_buf.clone());
             self.out
-                .publish(Bytes::from(Message::WireChunk(chunk).encode()));
+                .publish(Bytes::from(Message::WireChunk(chunk).encode()), epoch.id);
 
             published += 1;
             if published >= PRIME_CHUNKS {

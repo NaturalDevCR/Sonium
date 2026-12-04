@@ -53,5 +53,51 @@
         "name": "Status"
       }
     }
+  },
+  "entity": {
+    "sensor": {
+      "clock_state": {
+        "name": "Clock state",
+        "state": {
+          "native": "Native",
+          "synchronized": "Synchronized",
+          "holdover": "Holdover",
+          "clock_unavailable": "Clock unavailable"
+        }
+      },
+      "clock_configured_mode": {
+        "name": "Configured clock mode",
+        "state": {
+          "native": "Native",
+          "system": "System",
+          "ptp_software": "Software PTP",
+          "ptp_hardware": "Hardware PTP"
+        }
+      },
+      "clock_effective_mode": {
+        "name": "Effective clock mode",
+        "state": {
+          "native": "Native",
+          "system": "System",
+          "ptp_software": "Software PTP",
+          "ptp_hardware": "Hardware PTP"
+        }
+      },
+      "clock_recovery": {
+        "name": "Clock recovery",
+        "state": {
+          "normal": "Normal",
+          "fallback": "Fallback",
+          "qualifying": "Qualifying",
+          "waiting": "Waiting"
+        }
+      },
+      "clock_uncertainty": {
+        "name": "Clock uncertainty"
+      },
+      "client_clock_uncertainty": {
+        "name": "Presentation clock uncertainty"
+      }
+    }
   }
 }

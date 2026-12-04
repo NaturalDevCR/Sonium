@@ -1,6 +1,10 @@
 use socket2::{SockRef, TcpKeepalive};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
@@ -12,21 +16,28 @@ use sonium_transport::arq::{decode_time_echo, encode_time_probe};
 use sonium_transport::{ArqReceiver, RtpPacket, RTP_CLOCK_RATE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sonium_common::config::{ClientConfig, MAX_CLIENT_ID_LEN};
+use sonium_common::config::{ClientConfig, SyncMode, MAX_CLIENT_ID_LEN};
 use sonium_protocol::{
-    header::{validate_payload_size, HEADER_SIZE},
-    messages::{EqBand, HealthReport, Hello, Message, TimeMsg},
+    header::{validate_payload_size, Timestamp, HEADER_SIZE},
+    messages::{
+        EqBand, HealthReport, Hello, Message, PresentationClockV1, PtpTimeline, TimeMsg,
+        SYSTEM_CLOCK_VERSION,
+    },
     MessageHeader, MessageType,
 };
+use sonium_sync::external_clock::ExternalClock;
+use sonium_sync::recovery::ClockRecovery;
+use sonium_sync::system_clock::SYSTEM_CLOCK_POLL;
 use sonium_sync::time_provider::now_us;
-use sonium_sync::{PcmChunk, SyncBuffer, TimeProvider};
+use sonium_sync::{NtpTimeSource, PcmChunk, SyncBuffer, TimeSource};
 
 use crate::decoder::ActiveDecoder;
 use crate::ducking::{DuckEnvelope, DuckGain};
 use crate::eq::SmoothedEqProcessor;
 use crate::player::Player;
+use crate::system_sync::{NativeBridge, SystemPeer};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 enum IncomingFrame {
     Message(MessageHeader, Vec<u8>),
@@ -140,15 +151,37 @@ pub async fn run_with_status(
     status_tx: Option<mpsc::UnboundedSender<ConnectionStatus>>,
     on_server: bool,
 ) -> anyhow::Result<()> {
+    cfg.validate()?;
+    if !cfg!(target_os = "linux") && !cfg.sync.modes().any(|mode| mode == SyncMode::Native) {
+        match cfg.sync.mode {
+            SyncMode::Native => {}
+            SyncMode::System => anyhow::bail!(
+                "system clock health is unknown on this platform; use native synchronization"
+            ),
+            SyncMode::PtpSoftware => anyhow::bail!("ptp_software requires LinuxPTP on Linux"),
+            SyncMode::PtpHardware => anyhow::bail!("ptp_hardware requires LinuxPTP on Linux"),
+        }
+    }
     let mut backoff = Duration::from_millis(500);
+    let mut policy = ClockRecovery::new(&cfg.sync);
+    let mut preferred = None;
 
     loop {
         let _ = status_tx
             .as_ref()
             .map(|tx| tx.send(ConnectionStatus::Connecting));
 
+        let eligible: Vec<_> = policy.candidates(None, Instant::now()).collect();
+        let Some(mode) = preferred
+            .filter(|mode| eligible.contains(mode))
+            .or_else(|| eligible.first().copied())
+        else {
+            tokio::time::sleep(SYSTEM_CLOCK_POLL).await;
+            continue;
+        };
+        preferred = Some(mode);
         match connect_and_run(
-            &server_addr,
+            (&server_addr, mode),
             &cfg,
             health_tx.clone(),
             status_tx.clone(),
@@ -165,6 +198,20 @@ pub async fn run_with_status(
                 backoff = Duration::from_millis(500);
             }
             Err(e) => {
+                match e.downcast_ref::<ClockAction>() {
+                    Some(ClockAction::Failed(_)) => {
+                        policy.failed(mode, Instant::now());
+                        preferred = None;
+                        backoff = Duration::from_millis(500);
+                    }
+                    Some(ClockAction::Promote(next)) => {
+                        preferred = Some(*next);
+                        info!(?mode, preferred = ?next, "Reconnecting to qualify preferred clock for playback");
+                        backoff = Duration::from_millis(500);
+                        continue;
+                    }
+                    None => {}
+                }
                 let _ = status_tx
                     .as_ref()
                     .map(|tx| tx.send(ConnectionStatus::Error(e.to_string())));
@@ -179,8 +226,25 @@ pub async fn run_with_status(
     }
 }
 
+#[derive(Debug)]
+enum ClockAction {
+    Failed(anyhow::Error),
+    Promote(SyncMode),
+}
+
+impl std::fmt::Display for ClockAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(error) => write!(f, "{error:#}"),
+            Self::Promote(mode) => write!(f, "preferred clock is ready: {mode:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ClockAction {}
+
 async fn connect_and_run(
-    addr: &str,
+    (addr, mode): (&str, SyncMode),
     cfg: &ClientConfig,
     health_tx: Option<mpsc::UnboundedSender<HealthReport>>,
     status_tx: Option<mpsc::UnboundedSender<ConnectionStatus>>,
@@ -191,21 +255,25 @@ async fn connect_and_run(
     stream.set_nodelay(true)?;
     configure_tcp_stream(&stream);
     let server_ip = stream.peer_addr()?.ip();
-    *backoff = Duration::from_millis(500);
+    if mode == SyncMode::Native {
+        *backoff = Duration::from_millis(500);
+    }
     let (reader, mut writer) = stream.into_split();
     let _ = status_tx
         .as_ref()
         .map(|tx| tx.send(ConnectionStatus::Connected));
-    info!(%addr, "Connected to server (TCP_NODELAY=true)");
-
-    let mut time_provider = TimeProvider::new();
-    time_provider.set_on_server(on_server);
+    info!(%addr, ?mode, "Connected to server (TCP_NODELAY=true)");
 
     // Bind a local UDP socket for RTP media reception.
     // Port 0 lets the OS assign an ephemeral port; we advertise it in Hello.
     let udp_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     let udp_port = udp_socket.local_addr()?.port();
     debug!(udp_port, "UDP media socket bound");
+
+    let external_clock = ExternalClock::start_mode(&cfg.sync, mode)
+        .await
+        .context("cannot start external synchronization")
+        .map_err(ClockAction::Failed)?;
 
     // 1. Send Hello (direct write, before the writer task takes ownership)
     let hostname = hostname::get()
@@ -217,9 +285,48 @@ async fn connect_and_run(
     let mut hello_msg = Hello::new(display_name, &client_id);
     hello_msg.hostname = display_name.to_owned();
     hello_msg.udp_port = udp_port;
+    hello_msg.playback_clock = external_clock.as_ref().map(|_| mode);
     let hello = Message::Hello(hello_msg);
     write_all_with_timeout(&mut writer, &hello.encode()).await?;
     info!(udp_port, "Hello sent");
+
+    let system_clock = external_clock.as_ref().map(|clock| clock.timeline.clone());
+    let native_clock = NtpTimeSource::with_shared_clock(on_server);
+    let time_provider = native_clock.provider();
+    let clock: &dyn TimeSource = match system_clock.as_deref() {
+        Some(system) => system,
+        None => &native_clock,
+    };
+    let system_peer = external_clock
+        .as_ref()
+        .map(|clock| Arc::new(SystemPeer::new(Instant::now(), clock.ptp_identity.clone())));
+
+    let native_bridge = Arc::new(NativeBridge::new());
+    let now_presentation = || {
+        if system_clock.is_some() {
+            clock.now_server_us()
+        } else {
+            native_bridge
+                .local_now_us()
+                .saturating_add(time_provider.total_offset_us())
+        }
+    };
+    let probe_now = || match system_clock.as_deref() {
+        Some(clock) => clock.scheduling_now_if_usable(),
+        None => Some(native_bridge.local_now_us()),
+    };
+    let mut settings_seen = false;
+    let mut send_playout_telemetry = false;
+    let playback_clock_ready = |settings_seen| {
+        settings_seen
+            && native_bridge.ready()
+            && system_peer.as_ref().is_none_or(|peer| peer.is_verified())
+            && system_clock.as_ref().is_none_or(|clock| clock.is_usable())
+    };
+    let mut presentation: Option<PresentationClockV1> = None;
+    let mut promotion: Option<Pin<Box<dyn Future<Output = SyncMode> + Send>>> = None;
+    let (probe_evidence, probe_observer) = watch::channel(None);
+    let mut native_rtt_bound_us = None;
 
     // Channel and writer task: all subsequent writes go through the channel
     // so the main select! loop never blocks on TCP backpressure.
@@ -245,6 +352,7 @@ async fn connect_and_run(
     let mut server_latency_ms: i32 = 0;
     // Last group target broadcast by the server, used to compute sync_error_to_group_us.
     let mut last_group_target_us: Option<i64> = None;
+    let mut accepted_group_target: Option<(i64, u16, Instant)> = None;
 
     let mut pending_time: Option<(u16, i64)> = None; // (msg_id, sent_us)
 
@@ -273,17 +381,22 @@ async fn connect_and_run(
     let mut quick_sync_remaining = 50u8;
     let mut sync_tick = tokio::time::interval(tokio::time::Duration::from_millis(100));
     let mut health_tick = tokio::time::interval(tokio::time::Duration::from_secs(2));
+    let mut system_tick = tokio::time::interval(SYSTEM_CLOCK_POLL);
+    system_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sync_seq: u16 = 0;
-    queue_time_request(&ctrl_tx, &mut sync_seq, &mut pending_time);
+    queue_time_request(&ctrl_tx, &mut sync_seq, &mut pending_time, probe_now());
 
-    let result = loop {
+    let result = async { loop {
         tokio::select! {
             // Audio pump: drain every chunk that is ready from SyncBuffer into the
             // Player ring buffer.  We no longer gate on target depth — Snapcast-style
             // behaviour: if a chunk is due, play it.  The Player ring buffer absorbs
             // jitter; underruns are handled by the CPAL callback fade-to-silence.
             _ = audio_tick.tick() => {
-                let now_server_ms = time_provider.to_server_time(now_us()) / 1_000;
+                if !playback_clock_ready(settings_seen) {
+                    continue;
+                }
+                let now_server_ms = now_presentation() / 1_000;
                 if !announcement_acks.send(duck_envelope.tick(now_server_ms)) {
                     warn!("Control queue saturated — disconnecting before announcement ACKs can grow unbounded");
                     break Ok(());
@@ -291,11 +404,11 @@ async fn connect_and_run(
                 if playback_handle.is_some() {
                     continue;
                 }
-                if time_provider.sample_count() == 0 {
+                if system_peer.is_none() && time_provider.sample_count() == 0 {
                     continue;
                 }
                 if let (Some(pl), Some(buf)) = (player.as_mut(), sync_buf.as_mut()) {
-                    let now_server = time_provider.to_server_time(now_us());
+                    let now_server = now_presentation();
                     while let Some(chunk) = buf.pop_ready(now_server) {
                         if let Err(e) = pl.write(&chunk.samples) {
                             warn!("Audio pump write error: {e}");
@@ -307,7 +420,10 @@ async fn connect_and_run(
 
             // Sync clock with server
             _ = sync_tick.tick() => {
-                let is_quick = quick_sync_remaining > 0 || time_provider.sample_count() < 50;
+                let is_quick = quick_sync_remaining > 0 || system_peer.as_ref().map_or_else(
+                    || time_provider.sample_count() < 50,
+                    |peer| !peer.is_verified(),
+                );
                 if is_quick {
                     quick_sync_remaining = quick_sync_remaining.saturating_sub(1);
                 } else if sync_tick.period().as_millis() == 100 {
@@ -315,42 +431,78 @@ async fn connect_and_run(
                     sync_tick.tick().await;
                 }
 
-                queue_time_request(&ctrl_tx, &mut sync_seq, &mut pending_time);
+                queue_time_request(&ctrl_tx, &mut sync_seq, &mut pending_time, probe_now());
+            }
+
+            candidate = async {
+                match promotion.as_mut() {
+                    Some(qualification) => qualification.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                promotion = None;
+                break Err(ClockAction::Promote(candidate).into());
+            }
+
+            _ = system_tick.tick() => {
+                if native_bridge.expired() {
+                    break Err(ClockAction::Failed(anyhow::anyhow!("native timing probe expired on bridged presentation clock")).into());
+                }
+                if let (Some(clock), Some(peer)) = (&external_clock, &system_peer) {
+                    if let Err(error) = clock.check().context("external clock synchronization lost") {
+                        break Err(ClockAction::Failed(error).into());
+                    }
+                    if let Err(error) = peer.check_freshness(Instant::now()) {
+                        break Err(ClockAction::Failed(error).into());
+                    }
+                }
             }
 
             // Health report
             _ = health_tick.tick() => {
-                let now_server = time_provider.to_server_time(now_us());
+                if !playback_clock_ready(settings_seen) {
+                    continue;
+                }
+                let now_server = now_presentation();
+                let snapshot = clock.snapshot();
+                let clock_offset_us = if native_bridge.enabled() {
+                    native_bridge.applied_offset_us()
+                } else {
+                    snapshot.offset_us.unwrap_or(0)
+                };
+                let uncertainty_us = if let Some(peer) = system_peer.as_ref() {
+                    peer.uncertainty_us().zip(snapshot.uncertainty_us)
+                        .map(|(alignment, local)| alignment.saturating_add(local))
+                } else if !time_provider.is_stale() {
+                    native_rtt_bound_us.zip(snapshot.offset_std_dev_us)
+                        .map(|(rtt_bound, estimation_error)| rtt_bound + estimation_error.ceil() as u64)
+                } else {
+                    None
+                };
                 let report_msg = if let Some(buf) = sync_buf.as_mut() {
                     let player_health = player.as_ref().map(|p| p.take_health()).unwrap_or_default();
 
                     // When the experimental callback path is active, audio lives in
                     // PlaybackTimeline (playback_handle), not in the legacy SyncBuffer.
                     // Pull metrics from the right source so the server sees real data.
-                    let (jitter, buffer_depth_ms, stale_drops, underruns, buf_len, drift_drops, drift_dups) =
+                    let (buffer_report, jitter, buf_len, output_underruns) =
                         if let Some(playback) = playback_handle.as_ref() {
-                            let rep = playback.get_report(now_server);
                             (
+                                playback.get_report(now_server),
                                 (playback.jitter_us() / 1000) as u32,
-                                rep.buffer_depth_ms,
-                                rep.stale_drop_count,
-                                rep.underrun_count,
                                 playback.len() as u32,
-                                player_health.drift_drop_count + buf.take_drift_drop_count(),
-                                player_health.drift_dup_count + buf.take_drift_dup_count(),
+                                0,
                             )
                         } else {
-                            let report = buf.get_report(now_server);
                             (
+                                buf.get_report(now_server),
                                 (buf.jitter_us() / 1000) as u32,
-                                report.buffer_depth_ms,
-                                report.stale_drop_count,
-                                report.underrun_count + player_health.underrun_count,
                                 buf.len() as u32,
-                                player_health.drift_drop_count + buf.take_drift_drop_count(),
-                                player_health.drift_dup_count + buf.take_drift_dup_count(),
+                                player_health.underrun_count,
                             )
                         };
+                    let drift_drops = player_health.drift_drop_count + buf.take_drift_drop_count();
+                    let drift_dups = player_health.drift_dup_count + buf.take_drift_dup_count();
 
                     let output_buffer_ms = player
                         .as_ref()
@@ -359,27 +511,22 @@ async fn connect_and_run(
                     let target_playout_latency_ms =
                         playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) as u32;
 
-                    // Pull playout-error percentiles from whichever buffer is active.
-                    let (playout_p50, playout_p95, playout_p99) =
-                        if let Some(playback) = playback_handle.as_ref() {
-                            playback.playout_error_percentiles_us()
-                        } else {
-                            buf.playout_error_percentiles_us()
-                        };
-
-                    let clock_offset_us = time_provider.offset_us();
-                    let total_offset_us = time_provider.total_offset_us();
-                    let group_offset_applied_us = total_offset_us - clock_offset_us;
+                    let group_offset_applied_us = if system_clock.is_some() || native_bridge.enabled() {
+                        0
+                    } else {
+                        time_provider.group_offset_us()
+                    };
+                    let total_offset_us = clock_offset_us.saturating_add(group_offset_applied_us);
                     let sync_error_to_group_us = match last_group_target_us {
                         Some(target) => total_offset_us - target,
                         None => 0,
                     };
 
-                    sonium_protocol::messages::HealthReport::new(
-                        underruns,
+                    let mut report = sonium_protocol::messages::HealthReport::new(
+                        buffer_report.underrun_count.saturating_add(output_underruns),
                         player_health.overrun_count,
-                        stale_drops,
-                        buffer_depth_ms,
+                        buffer_report.stale_drop_count,
+                        buffer_report.buffer_depth_ms,
                         jitter,
                         (clock_offset_us / 1000) as i32,
                     )
@@ -407,25 +554,48 @@ async fn connect_and_run(
                         sync_error_to_group_us,
                     )
                     .with_playout_error(
-                        playout_p50,
-                        playout_p95,
-                        playout_p99,
+                        buffer_report.playout_error_us_p50,
+                        buffer_report.playout_error_us_p95,
+                        buffer_report.playout_error_us_p99,
                         player_health.callback_duration_p99_us,
                         player_health.output_latency_us,
-                    )
+                    );
+                    report.audio_device_drift_ppm = player_health.audio_device_drift_ppm;
+                    report.playout_sampled = buffer_report.playout_sampled;
+                    report.playout_deadline_misses = buffer_report.playout_deadline_misses;
+                    if report.playout_sampled == Some(true) && !native_bridge.enabled() {
+                        report.group_comparison_error_us = accepted_group_target.filter(|(_, _, received_at)| {
+                            received_at.elapsed() <= Duration::from_secs(1)
+                        }).zip(playback_offset.as_ref())
+                            .map(|((target, _, _), offset)| offset.load(Ordering::Relaxed).saturating_sub(target));
+                    }
+                    report
                 } else {
                     // Send idle report to keep status "Connected"
                     sonium_protocol::messages::HealthReport::new(
                         0, 0, 0, 0, 0,
-                        (time_provider.offset_us() / 1000) as i32,
+                        (clock_offset_us / 1000) as i32,
                     )
                 };
 
+                let resample_ppm = playback_handle.as_ref().map_or(0, |p| p.resample_ppm());
+                let mut report_msg = report_msg.with_resample_metrics(0, resample_ppm)
+                    .with_clock_uncertainty(uncertainty_us.map(|value| value.min(u64::from(u32::MAX)) as u32));
+                report_msg.effective_clock_mode = Some(mode);
                 if let Some(tx) = health_tx.as_ref() {
                     let _ = tx.send(report_msg.clone());
                 }
 
-                let msg = Message::HealthReport(report_msg).encode();
+                let network_report = if send_playout_telemetry {
+                    report_msg
+                } else {
+                    report_msg.without_playout_telemetry()
+                };
+                let mut header = MessageHeader::new(MessageType::HealthReport, 0);
+                if network_report.group_comparison_error_us.is_some() {
+                    header.refers_to = accepted_group_target.map_or(0, |(_, revision, _)| revision);
+                }
+                let msg = Message::HealthReport(network_report).encode_with_header(header);
                 if ctrl_tx.try_send(msg).is_err() {
                     warn!("Control queue saturated — disconnecting slow server connection");
                     break Ok(());
@@ -448,19 +618,30 @@ async fn connect_and_run(
 
                 match hdr.msg_type {
                     MessageType::CodecHeader => {
+                        accepted_group_target = None;
                         let ch = sonium_protocol::messages::CodecHeader::decode(&payload)?;
                         info!(codec = %ch.codec, "CodecHeader received");
                         let dec = ActiveDecoder::from_codec(&ch.codec, &ch.header_data)?;
                         let fmt = dec.sample_format();
 
-                        let offset_us = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(time_provider.offset_us()));
-                        let playback = if cfg.experimental_callback {
-                            Some(crate::player::PlaybackHandle::new(fmt, offset_us.clone()))
-                        } else {
-                            None
-                        };
+                        let offset_us = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(time_provider.total_offset_us()));
+                        let playback = cfg.experimental_callback.then(|| {
+                            if let (Some(clock), Some(peer)) = (&system_clock, &system_peer) {
+                                crate::player::PlaybackHandle::new_system(fmt, clock.clone(), peer.clone())
+                            } else {
+                                crate::player::PlaybackHandle::new_native(fmt, offset_us.clone(), native_bridge.clone())
+                            }
+                        });
 
-                        let p   = Player::new(fmt, cfg.device.as_deref(), playback.clone(), duck_gain.clone())?;
+                        if let Some(handle) = &playback {
+                            handle.set_max_resample_correction_ppm(cfg.max_resample_correction_ppm);
+                            handle.set_target_buffer_ms(server_buffer_ms + cfg.latency_ms + server_latency_ms);
+                        }
+                        let p = Player::new_with_bridge(
+                            fmt, cfg.device.as_deref(), playback.clone(), duck_gain.clone(),
+                            system_clock.is_none().then(|| native_bridge.clone()),
+                            cfg.realtime_priority.unwrap_or(true),
+                        )?;
                         let mut buf = SyncBuffer::new(fmt);
                         let target_buffer_ms =
                             playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) as i32;
@@ -474,13 +655,54 @@ async fn connect_and_run(
                         sync_buf = Some(buf);
                         playback_handle = playback;
                         playback_offset = Some(offset_us);
-                        let _ = status_tx
-                            .as_ref()
-                            .map(|tx| tx.send(ConnectionStatus::Ready));
+                        if playback_clock_ready(settings_seen) {
+                            let _ = status_tx
+                                .as_ref()
+                                .map(|tx| tx.send(ConnectionStatus::Ready));
+                        }
                     }
 
                     MessageType::ServerSettings => {
                         let ss = sonium_protocol::messages::ServerSettings::decode(&payload)?;
+                        if cfg.requires_strict_profile_transport() {
+                            anyhow::ensure!(
+                                ss.transport_mode == "rtp_udp" && ss.server_udp_port > 0
+                                    && ss.presentation_clock.as_ref().is_some_and(|clock| clock.mode == SyncMode::PtpHardware),
+                                "the real_time profile requires a hardware PTP server using RTP/UDP"
+                            );
+                        }
+                        let first_settings = !settings_seen;
+                        if first_settings {
+                            send_playout_telemetry = ss.health_report_version
+                                == Some(sonium_protocol::messages::HEALTH_REPORT_TELEMETRY_VERSION);
+                        }
+                        accept_presentation(&mut presentation, ss.presentation_clock, ss.system_clock_version, first_settings)
+                            .map_err(ClockAction::Failed)?;
+                        if let Some(peer) = system_peer.as_ref() {
+                            peer.accept_settings(ss.system_clock_version, ss.ptp_clock.as_ref())
+                                .map_err(ClockAction::Failed)?;
+                        } else if first_settings && (ss.system_clock_version.is_some()
+                            || presentation.as_ref().is_some_and(|clock| !clock.group_servo))
+                        {
+                            // The advertised projection has its own origin, even on localhost.
+                            time_provider.set_on_server(false);
+                            time_provider.reset();
+                            native_bridge.enable();
+                            pending_time = None;
+                            queue_time_request(&ctrl_tx, &mut sync_seq, &mut pending_time, probe_now());
+                        }
+                        if first_settings && ss.system_clock_version == Some(SYSTEM_CLOCK_VERSION)
+                            && cfg.sync.auto_recover && cfg!(target_os = "linux")
+                            && mode != cfg.sync.mode
+                        {
+                            promotion = Some(Box::pin(qualify_preferred(
+                                cfg.sync.clone(), mode, ss.ptp_clock.clone(), probe_observer.clone(),
+                            )));
+                        }
+                        settings_seen = true;
+                        if first_settings && player.is_some() && playback_clock_ready(settings_seen) {
+                            let _ = status_tx.as_ref().map(|tx| tx.send(ConnectionStatus::Ready));
+                        }
                         volume   = ss.volume.min(100);
                         muted    = ss.muted;
                         eq_bands = ss.eq_bands;
@@ -536,7 +758,7 @@ async fn connect_and_run(
 
                             // Spawn UDP time-probe task for low-jitter clock sync.
                             // Uses a separate socket so it doesn't mix with audio traffic.
-                            {
+                            if system_clock.is_none() && !native_bridge.enabled() {
                                 let (time_tx, time_rx) = tokio_mpsc::unbounded_channel();
                                 udp_time_rx = Some(time_rx);
                                 let probe_addr = server_udp_addr;
@@ -544,11 +766,12 @@ async fn connect_and_run(
                                 info!(%server_udp_addr, "UDP time-probe task started");
                             }
 
+                            let expected_ssrc = presentation.as_ref().and_then(|clock| clock.media_ssrc);
                             udp_recv_task = Some(tokio::spawn(async move {
                                 if is_arq {
                                     // ARQ mode: use ArqReceiver for reliable delivery with
                                     // NACK-based retransmission and FEC recovery.
-                                    let mut arq = ArqReceiver::new(sock.clone(), server_udp_addr, 0);
+                                    let mut arq = ArqReceiver::new(sock.clone(), server_udp_addr, expected_ssrc.unwrap_or(0));
                                     loop {
                                         match arq.recv_audio().await {
                                             Ok(Some(frame)) => {
@@ -581,10 +804,10 @@ async fn connect_and_run(
                                     // Plain RTP/UDP mode: no reliability layer.
                                     let mut buf = vec![0u8; 65_535];
                                     loop {
-                                        match sock.recv(&mut buf).await {
-                                            Ok(n) => {
+                                        match sock.recv_from(&mut buf).await {
+                                            Ok((n, from)) if from == server_udp_addr => {
                                                 match RtpPacket::decode(&buf[..n]) {
-                                                    Ok(pkt) => {
+                                                    Ok(pkt) if expected_ssrc.is_none_or(|ssrc| pkt.ssrc == ssrc) => {
                                                         if udp_tx
                                                             .send(UdpMediaEvent::Packet {
                                                                 sequence: pkt.sequence,
@@ -596,6 +819,7 @@ async fn connect_and_run(
                                                             break;
                                                         }
                                                     }
+                                                    Ok(_) => {}
                                                     Err(e) => {
                                                         debug!("RTP decode error: {e}");
                                                         if udp_tx.send(UdpMediaEvent::DecodeError).is_err() {
@@ -604,6 +828,7 @@ async fn connect_and_run(
                                                     }
                                                 }
                                             }
+                                            Ok(_) => {}
                                             Err(e) => {
                                                 warn!("UDP receiver error: {e}");
                                                 break;
@@ -630,6 +855,9 @@ async fn connect_and_run(
                     }
 
                     MessageType::WireChunk => {
+                        if !playback_clock_ready(settings_seen) {
+                            continue;
+                        }
                         let chunk = sonium_protocol::messages::WireChunk::decode(&payload)?;
                         if let (Some(dec), Some(_pl), Some(_buf)) =
                             (decoder.as_mut(), player.as_mut(), sync_buf.as_mut())
@@ -650,7 +878,7 @@ async fn connect_and_run(
                             let playout_us = chunk.timestamp.to_micros()
                                 + playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
 
-                            let now_server = time_provider.to_server_time(now_us());
+                            let now_server = now_presentation();
                             if !samples.is_empty() {
                                 let pcm_chunk = PcmChunk::new(playout_us, samples, dec.sample_format());
                                 if let Some(playback) = playback_handle.as_ref() {
@@ -664,7 +892,7 @@ async fn connect_and_run(
 
                     MessageType::AnnouncementControl => {
                         let control = sonium_protocol::messages::AnnouncementControlV1::decode(&payload)?;
-                        let now_server_ms = time_provider.to_server_time(now_us()) / 1_000;
+                        let now_server_ms = now_presentation() / 1_000;
                         let acknowledgements =
                             duck_envelope.handle_control(control, now_server_ms);
                         if !announcement_acks.send(acknowledgements) {
@@ -674,15 +902,77 @@ async fn connect_and_run(
                     }
 
                     MessageType::Time => {
-                        if let Some((expected_id, sent_us)) = pending_time.take() {
+                        if let Some((expected_id, sent_us)) = pending_time {
                             if hdr.refers_to == expected_id {
-                                let recv_us = now_us();
-                                let rtt_us = recv_us - sent_us;
+                                pending_time = None;
+                                let recv_us = match &system_clock {
+                                    Some(clock) => match clock.scheduling_now_if_usable() {
+                                        Some(now) => now,
+                                        None => break Err(ClockAction::Failed(anyhow::anyhow!("local system clock expired before the probe reply")).into()),
+                                    },
+                                    None => native_bridge.local_now_us(),
+                                };
+                                let Some(rtt_us) = recv_us.checked_sub(sent_us).filter(|rtt| *rtt >= 0) else {
+                                    continue;
+                                };
                                 let time_msg = TimeMsg::decode(&payload)?;
                                 let server_lat_us = time_msg.latency.to_micros();
+                                let evidence = ProbeEvidence::from_reply(sent_us, recv_us, server_lat_us);
+                                if let Some(evidence) = evidence {
+                                    probe_evidence.send_replace(Some(evidence));
+                                }
+                                if let Some(peer) = system_peer.as_ref() {
+                                    match peer.observe(sent_us, recv_us, server_lat_us, Instant::now()) {
+                                        Ok(true) => {
+                                            *backoff = Duration::from_millis(500);
+                                            duck_envelope.discard_expired_unstarted(recv_us / 1_000);
+                                            info!("Server system clock alignment verified");
+                                            if player.is_some() {
+                                                let _ = status_tx.as_ref().map(|tx| tx.send(ConnectionStatus::Ready));
+                                            }
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => break Err(ClockAction::Failed(error).into()),
+                                    }
+                                    continue;
+                                }
+                                let was_ready = native_bridge.ready();
+                                if native_bridge.enabled() {
+                                    if native_bridge.expired() {
+                                        break Err(ClockAction::Failed(anyhow::anyhow!("native timing probe expired")).into());
+                                    }
+                                    let Some(evidence) = evidence else { continue };
+                                    if was_ready && evidence.excludes(now_presentation()) {
+                                        break Err(ClockAction::Failed(anyhow::anyhow!(
+                                            "native mapping no longer matches the server presentation clock"
+                                        )).into());
+                                    }
+                                }
+                                let count = time_provider.sample_count();
                                 time_provider.update(sent_us, recv_us, server_lat_us);
+                                let total_offset_us = time_provider.total_offset_us();
+                                if native_bridge.enabled() {
+                                    if !evidence.is_some_and(|probe| probe.covers(
+                                        native_bridge.local_now_us().saturating_add(total_offset_us)
+                                    )) {
+                                        continue;
+                                    }
+                                    if !native_bridge.record_probe(total_offset_us) {
+                                        break Err(ClockAction::Failed(anyhow::anyhow!("native timing probe expired")).into());
+                                    }
+                                    if !was_ready {
+                                        info!(rtt_us, "Native mapping to server presentation clock verified");
+                                        duck_envelope.discard_expired_unstarted(now_presentation() / 1_000);
+                                        if player.is_some() {
+                                            let _ = status_tx.as_ref().map(|tx| tx.send(ConnectionStatus::Ready));
+                                        }
+                                    }
+                                }
+                                if native_bridge.enabled() || time_provider.sample_count() > count {
+                                    native_rtt_bound_us = Some((rtt_us as u64).div_ceil(2));
+                                }
                                 if let Some(offset) = playback_offset.as_ref() {
-                                    offset.store(time_provider.total_offset_us(), std::sync::atomic::Ordering::Relaxed);
+                                    offset.store(total_offset_us, Ordering::Relaxed);
                                 }
                                 let offset_ms = time_provider.offset_us() / 1000;
                                 let rtt_ms = rtt_us / 1000;
@@ -710,6 +1000,8 @@ async fn connect_and_run(
                         // sync removed (up to +/-50 ms). The measured offset is used as-is.
                         if let Ok(Message::GroupSync(gs)) = Message::from_payload(&hdr, &payload) {
                             last_group_target_us = Some(gs.group_offset_us);
+                            accepted_group_target = (hdr.refers_to != 0 && system_clock.is_none() && !native_bridge.enabled())
+                                .then(|| (gs.group_offset_us, hdr.refers_to, Instant::now()));
                         }
                     }
 
@@ -720,13 +1012,19 @@ async fn connect_and_run(
             // UDP time-probe echoes: feed into Kalman filter with UDP noise model.
             udp_time_result = recv_optional_udp_time(&mut udp_time_rx) => {
                 if let Some((t_sent, t_recv, t_server_recv)) = udp_time_result {
-                    let server_lat_us = t_server_recv - t_sent;
+                    let Some((rtt_us, server_lat_us)) = udp_probe_intervals(t_sent, t_recv, t_server_recv) else {
+                        continue;
+                    };
+                    let count = time_provider.sample_count();
                     time_provider.update_udp(t_sent, t_recv, server_lat_us);
+                    if time_provider.sample_count() > count {
+                        native_rtt_bound_us = Some((rtt_us as u64).div_ceil(2));
+                    }
                     if let Some(offset) = playback_offset.as_ref() {
                         offset.store(time_provider.total_offset_us(), std::sync::atomic::Ordering::Relaxed);
                     }
                     debug!(
-                        rtt_us = t_recv - t_sent,
+                        rtt_us,
                         offset_us = time_provider.offset_us(),
                         "UDP time probe echo processed"
                     );
@@ -735,6 +1033,9 @@ async fn connect_and_run(
 
             // RTP/UDP media path: WireChunk payloads received from UDP socket
             udp_event = recv_optional_udp(&mut udp_chunk_rx) => {
+                if !playback_clock_ready(settings_seen) {
+                    continue;
+                }
                 match udp_event {
                     Some(UdpMediaEvent::Packet { sequence, timestamp, payload }) => {
                         rtp_packets_received = rtp_packets_received.saturating_add(1);
@@ -788,7 +1089,7 @@ async fn connect_and_run(
                                 let first_missing_back = i64::from(conceal_count);
                                 // Snapshot server time once for the whole concealment burst;
                                 // also used as the arrival timestamp in SyncBuffer::push.
-                                let now_server = time_provider.to_server_time(now_us());
+                                let now_server = now_presentation();
                                 // Mirror the stale-drop threshold from SyncBuffer::pop_ready so
                                 // we never insert a frame that would be discarded immediately.
                                 let target_buffer_us =
@@ -839,7 +1140,7 @@ async fn connect_and_run(
                             }
                             let playout_us = chunk.timestamp.to_micros()
                                 + playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
-                            let now_server = time_provider.to_server_time(now_us());
+                            let now_server = now_presentation();
                             if !samples.is_empty() {
                                 let pcm_chunk = PcmChunk::new(playout_us, samples, dec.sample_format());
                                 if let Some(playback) = playback_handle.as_ref() {
@@ -859,8 +1160,13 @@ async fn connect_and_run(
                 }
             }
         }
-    };
+    }}.await;
 
+    native_bridge.retire();
+    if let Some(clock) = &system_clock {
+        clock.retire();
+    }
+    drop(player);
     read_task.abort();
     writer_task.abort();
     if let Some(task) = udp_recv_task {
@@ -870,6 +1176,136 @@ async fn connect_and_run(
         task.abort();
     }
     result
+}
+
+fn accept_presentation(
+    pinned: &mut Option<PresentationClockV1>,
+    advertised: Option<PresentationClockV1>,
+    system_clock_version: Option<u8>,
+    initial: bool,
+) -> anyhow::Result<()> {
+    if let Some(clock) = advertised {
+        anyhow::ensure!(
+            clock.version == 1
+                && !clock.generation.is_empty()
+                && (!clock.group_servo || clock.mode == SyncMode::Native)
+                && clock.media_ssrc != Some(0)
+                && (clock.mode == SyncMode::Native) == system_clock_version.is_none(),
+            "incompatible presentation clock descriptor"
+        );
+        if initial {
+            *pinned = Some(clock);
+        } else {
+            anyhow::ensure!(
+                pinned.as_ref() == Some(&clock),
+                "presentation clock changed within a playback session"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ProbeEvidence {
+    received_at: Instant,
+    server_lower_us: i64,
+    server_upper_us: i64,
+}
+
+impl ProbeEvidence {
+    fn from_reply(sent_us: i64, received_us: i64, server_minus_sent_us: i64) -> Option<Self> {
+        let rtt_us = received_us
+            .checked_sub(sent_us)
+            .filter(|rtt| (0..=40_000).contains(rtt))?;
+        let server_received_us = sent_us.checked_add(server_minus_sent_us)?;
+        Some(Self {
+            received_at: Instant::now(),
+            server_lower_us: server_received_us,
+            server_upper_us: server_received_us.checked_add(rtt_us)?,
+        })
+    }
+
+    fn excludes(self, local_us: i64) -> bool {
+        let elapsed_us = self.received_at.elapsed().as_micros() as i64;
+        local_us
+            < self
+                .server_lower_us
+                .saturating_add(elapsed_us)
+                .saturating_sub(20_000)
+            || local_us
+                > self
+                    .server_upper_us
+                    .saturating_add(elapsed_us)
+                    .saturating_add(20_000)
+    }
+
+    fn fresh(self) -> bool {
+        self.received_at.elapsed() <= Duration::from_secs(2)
+    }
+
+    fn covers(self, local_us: i64) -> bool {
+        let age = self.received_at.elapsed();
+        if age > Duration::from_secs(2) {
+            return false;
+        }
+        // At local receipt, true server time lies between the server receive
+        // timestamp and that timestamp plus the measured RTT.
+        let elapsed_us = age.as_micros() as i64;
+        local_us.abs_diff(self.server_lower_us.saturating_add(elapsed_us)) <= 20_000
+            && local_us.abs_diff(self.server_upper_us.saturating_add(elapsed_us)) <= 20_000
+    }
+}
+
+async fn qualify_preferred(
+    config: sonium_common::config::SyncConfig,
+    incumbent: SyncMode,
+    ptp_clock: Option<PtpTimeline>,
+    evidence: watch::Receiver<Option<ProbeEvidence>>,
+) -> SyncMode {
+    let mut policy = ClockRecovery::new(&config);
+    let mut tick = tokio::time::interval(SYSTEM_CLOCK_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let next = policy.candidates(Some(incumbent), Instant::now()).next();
+        let Some(mode) = next else { continue };
+        let candidate = ExternalClock::start_mode(&config, mode).await;
+        if let Ok(clock) = candidate {
+            let compatible = clock.as_ref().is_none_or(|clock| {
+                SystemPeer::new(Instant::now(), clock.ptp_identity.clone())
+                    .accept_settings(Some(SYSTEM_CLOCK_VERSION), ptp_clock.as_ref())
+                    .is_ok()
+            });
+            if compatible {
+                let started = Instant::now();
+                let mut stable_since = None;
+                while started.elapsed() < policy.stable_for() + Duration::from_secs(5) {
+                    tick.tick().await;
+                    if clock
+                        .as_ref()
+                        .is_some_and(|clock| clock.check().is_err() || !clock.timeline.is_locked())
+                    {
+                        break;
+                    }
+                    let sample = *evidence.borrow();
+                    let aligned = sample.is_some_and(|sample| match &clock {
+                        Some(clock) => sample.covers(clock.timeline.now_server_us()),
+                        None => sample.fresh(),
+                    });
+                    if aligned {
+                        if stable_since.get_or_insert_with(Instant::now).elapsed()
+                            >= policy.stable_for()
+                        {
+                            return mode;
+                        }
+                    } else {
+                        stable_since = None;
+                    }
+                }
+            }
+        }
+        policy.failed(mode, Instant::now());
+    }
 }
 
 struct AnnouncementAckQueue {
@@ -959,10 +1395,13 @@ fn queue_time_request(
     ctrl_tx: &mpsc::Sender<Vec<u8>>,
     sync_seq: &mut u16,
     pending_time: &mut Option<(u16, i64)>,
+    sent_us: Option<i64>,
 ) {
+    let Some(sent_us) = sent_us else { return };
     *sync_seq = sync_seq.wrapping_add(1);
     let mut hdr = MessageHeader::new(MessageType::Time, 8);
     hdr.id = *sync_seq;
+    hdr.sent = Timestamp::from_micros(sent_us);
     let sent_us = hdr.sent.to_micros();
     let msg = Message::Time(TimeMsg::zero()).encode_with_header(hdr);
     if ctrl_tx.try_send(msg).is_ok() {
@@ -1040,6 +1479,16 @@ async fn recv_optional_udp_time(
     }
 }
 
+fn udp_probe_intervals(
+    sent_us: i64,
+    received_us: i64,
+    server_received_us: i64,
+) -> Option<(i64, i64)> {
+    let rtt_us = received_us.checked_sub(sent_us).filter(|rtt| *rtt >= 0)?;
+    let server_latency_us = server_received_us.checked_sub(sent_us)?;
+    Some((rtt_us, server_latency_us))
+}
+
 /// Sends periodic UDP time probes to the server and forwards echoes back via `result_tx`.
 ///
 /// Uses a dedicated UDP socket (separate from the audio path) so probe RTTs
@@ -1057,6 +1506,7 @@ async fn udp_time_probe_loop(
         }
     };
     let mut seq: u16 = 0;
+    let mut outstanding = None;
     let mut probe_tick = tokio::time::interval(tokio::time::Duration::from_millis(200));
     let mut recv_buf = [0u8; 64];
 
@@ -1068,20 +1518,26 @@ async fn udp_time_probe_loop(
                 if let Err(e) = sock.send_to(&probe, server_addr).await {
                     warn!("UDP time-probe send error: {e}");
                 }
+                outstanding = Some((seq, t_sent));
                 seq = seq.wrapping_add(1);
             }
             result = sock.recv_from(&mut recv_buf) => {
                 match result {
-                    Ok((n, _from)) => {
+                    Ok((n, from)) if from == server_addr => {
                         let t_recv = now_us();
-                        if let Some((_seq, t_sent, t_server_recv)) =
+                        if let Some((seq, t_sent, t_server_recv)) =
                             decode_time_echo(&recv_buf[..n])
                         {
+                            if outstanding != Some((seq, t_sent)) {
+                                continue;
+                            }
+                            outstanding = None;
                             if result_tx.send((t_sent, t_recv, t_server_recv)).is_err() {
                                 break;
                             }
                         }
                     }
+                    Ok(_) => {}
                     Err(e) => {
                         warn!("UDP time-probe recv error: {e}");
                     }
@@ -1208,6 +1664,63 @@ mod sync_volume_tests {
 mod tests {
     use super::*;
     use sonium_common::config::{validate_client_id, MAX_CLIENT_ID_LEN};
+
+    #[test]
+    fn presentation_settings_pin_generation_and_udp_identity() {
+        let mut pinned = None;
+        let advertised = PresentationClockV1 {
+            version: 1,
+            generation: "first".into(),
+            mode: SyncMode::PtpHardware,
+            group_servo: false,
+            media_ssrc: Some(42),
+        };
+        assert!(accept_presentation(&mut pinned, Some(advertised.clone()), Some(1), true).is_ok());
+        assert!(accept_presentation(&mut pinned, None, None, false).is_ok());
+        assert!(accept_presentation(
+            &mut pinned,
+            Some(PresentationClockV1 {
+                generation: "replacement".into(),
+                ..advertised.clone()
+            }),
+            Some(1),
+            false
+        )
+        .is_err());
+        assert!(accept_presentation(&mut None, Some(advertised), None, true).is_err());
+    }
+
+    #[test]
+    fn native_and_direct_clients_map_to_the_same_reference_with_different_local_origins() {
+        let native = NtpTimeSource::with_shared_clock(false);
+        let direct = SystemPeer::new(Instant::now(), None);
+        direct
+            .accept_settings(Some(SYSTEM_CLOCK_VERSION), None)
+            .unwrap();
+        // Same server receive timestamp and RTT. The native local origin is
+        // 500 ms ahead of the direct peer and must retain its own mapping.
+        native.provider().update(2_000_000, 2_002_000, -499_000);
+        assert!(direct
+            .observe(1_500_000, 1_502_000, 1_000, Instant::now())
+            .unwrap());
+        let mapped = 2_002_000 + native.provider().total_offset_us();
+        assert!(mapped.abs_diff(1_502_000) <= 1);
+
+        let sample = ProbeEvidence::from_reply(2_000_000, 2_002_000, -499_000).unwrap();
+        assert!(sample.covers(1_502_000));
+        assert!(!sample.covers(2_002_000));
+    }
+
+    #[test]
+    fn udp_probe_rejects_unrepresentable_intervals() {
+        assert_eq!(udp_probe_intervals(i64::MIN, i64::MAX, 0), None);
+        assert_eq!(udp_probe_intervals(0, -1, 0), None);
+        assert_eq!(udp_probe_intervals(-1, 1, i64::MAX), None);
+        assert_eq!(
+            udp_probe_intervals(10_000, 14_000, 8_000),
+            Some((4_000, -2_000))
+        );
+    }
 
     #[test]
     fn client_id_normalizes_fqdn_hostname_into_the_protocol_charset() {

@@ -112,6 +112,20 @@ impl DuckEnvelope {
         }
     }
 
+    pub(crate) fn discard_expired_unstarted(&mut self, now_ms: i64) {
+        if self.active.as_ref().is_some_and(|active| {
+            !active.started
+                && now_ms
+                    >= active
+                        .control
+                        .scheduled_at_ms
+                        .saturating_add(i64::from(active.control.max_duration_ms))
+        }) {
+            self.active = None;
+            self.gain.store(1.0);
+        }
+    }
+
     pub fn tick(&mut self, now_ms: i64) -> Vec<AnnouncementControlV1> {
         let Some(active) = self.active.as_mut() else {
             self.gain.store(1.0);

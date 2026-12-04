@@ -376,6 +376,13 @@ impl AnnouncementScheduler {
         Ok(events)
     }
 
+    pub(crate) fn cancel_all(&mut self, now_ms: i64) -> SchedulerEvents {
+        let mut events = SchedulerEvents::default();
+        let transitions = self.coordinator.cancel_all();
+        self.apply_transitions(transitions, now_ms, &mut events);
+        events
+    }
+
     /// Expire intents and fail operations whose expected acknowledgement did
     /// not arrive.  Expiry wins over an ACK timeout at the same observation.
     pub fn tick(&mut self, now_ms: i64) -> SchedulerEvents {

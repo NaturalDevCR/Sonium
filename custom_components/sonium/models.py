@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional, Self
 
 
 @dataclass
@@ -11,6 +11,7 @@ class HealthReport:
     jitter_ms: float = 0.0
     buffer_depth_ms: float = 0.0
     latency_ms: float = 0.0
+    clock_uncertainty_us: int | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> HealthReport:
@@ -20,6 +21,7 @@ class HealthReport:
             jitter_ms=d.get("jitter_ms", 0.0),
             buffer_depth_ms=d.get("buffer_depth_ms", 0.0),
             latency_ms=d.get("latency_ms", 0.0),
+            clock_uncertainty_us=d.get("clock_uncertainty_us"),
         )
 
 
@@ -126,8 +128,46 @@ class SoniumStream:
         )
 
 
+@dataclass(frozen=True)
+class ClockStatus:
+    configured_mode: str
+    effective_mode: str | None
+    state: str
+    recovery: str
+    uncertainty_us: int | None = None
+    holdover_ms: int | None = None
+    last_sync_age_ms: int | None = None
+    warning: str | None = None
+
+    @classmethod
+    def from_status(cls, status: dict[str, Any] | None) -> Self | None:
+        clock = status.get("clock") if isinstance(status, dict) else None
+        if not isinstance(clock, dict):
+            return None
+        configured_mode = clock.get("configured_mode")
+        state = clock.get("state")
+        recovery = clock.get("recovery")
+        if not (
+            isinstance(configured_mode, str)
+            and isinstance(state, str)
+            and isinstance(recovery, str)
+        ):
+            return None
+        return cls(
+            configured_mode=configured_mode,
+            effective_mode=clock.get("effective_mode"),
+            state=state,
+            recovery=recovery,
+            uncertainty_us=clock.get("uncertainty_us"),
+            holdover_ms=clock.get("holdover_ms"),
+            last_sync_age_ms=clock.get("last_sync_age_ms"),
+            warning=clock.get("warning"),
+        )
+
+
 @dataclass
 class SoniumData:
     clients: dict[str, SoniumClient] = field(default_factory=dict)
     groups: dict[str, SoniumGroup] = field(default_factory=dict)
     streams: dict[str, SoniumStream] = field(default_factory=dict)
+    clock: ClockStatus | None = None

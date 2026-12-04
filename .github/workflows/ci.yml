@@ -71,10 +71,12 @@ jobs:
       - name: Integration tests
         run: cargo test --workspace --tests -- --test-threads=4
 
+      - name: Clock deployment smoke
+        run: python3 tests/deployment/clock_smoke.py
+
       - name: Home Assistant adapter contract tests
         run: >-
-          python3 -m unittest tests/home_assistant/test_announcement.py
-          tests/home_assistant/test_group_mute.py -v
+          python3 -m unittest discover -s tests/home_assistant -v
 
       - name: Phase 1 deployment smoke
         if: runner.os == 'Linux'

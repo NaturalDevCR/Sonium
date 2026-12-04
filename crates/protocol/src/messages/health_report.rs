@@ -1,6 +1,21 @@
 use crate::wire::{WireRead, WireWrite};
 use serde::{Deserialize, Serialize};
+use sonium_common::config::SyncMode;
 use sonium_common::error::Result;
+
+const PLAYOUT_EXTENSION_MAGIC: &[u8; 4] = b"PHRT";
+/// Version of the optional client HealthReport telemetry tail.
+pub const HEALTH_REPORT_TELEMETRY_VERSION: u8 = 1;
+const PLAYOUT_EXTENSION_VERSION: u16 = HEALTH_REPORT_TELEMETRY_VERSION as u16;
+const PLAYOUT_EXTENSION_SIZE: u16 = 20;
+const UNKNOWN_CLOCK_UNCERTAINTY: u32 = u32::MAX;
+const HAS_CLOCK_UNCERTAINTY: u16 = 1 << 0;
+const HAS_DEVICE_DRIFT: u16 = 1 << 1;
+const HAS_DEADLINE_MISSES: u16 = 1 << 2;
+const HAS_CLOCK_MODE: u16 = 1 << 3;
+const HAS_GROUP_ERROR: u16 = 1 << 4;
+const HAS_PLAYOUT_SAMPLES: u16 = 1 << 5;
+const PLAYOUT_SAMPLED: u16 = 1 << 6;
 
 /// Coarse playback health state derived from client telemetry.
 ///
@@ -196,6 +211,24 @@ pub struct HealthReport {
     /// Combined ARQ+FEC packet recovery rate as percent of total loss, 0-10000 (basis points).
     #[serde(default)]
     pub arq_fec_combined_recovery_pct: u16,
+    /// Estimated presentation timing uncertainty from clock and probe evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_uncertainty_us: Option<u32>,
+    /// Estimated output sample-clock rate relative to nominal, in ppm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_device_drift_ppm: Option<i32>,
+    /// Chunks whose entire due window elapsed before exact callback dequeue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playout_deadline_misses: Option<u32>,
+    /// Reference mode actually used by the client for this playback session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_clock_mode: Option<SyncMode>,
+    /// Scheduling offset relative to an accepted native group target, in µs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_comparison_error_us: Option<i64>,
+    /// Whether exact callback dequeue recorded an estimated playout observation in this interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playout_sampled: Option<bool>,
 }
 
 impl HealthReport {
@@ -240,6 +273,12 @@ impl HealthReport {
             resample_ratio_ppm_commanded: 0,
             resample_ratio_ppm_applied: 0,
             arq_fec_combined_recovery_pct: 0,
+            clock_uncertainty_us: None,
+            audio_device_drift_ppm: None,
+            playout_deadline_misses: None,
+            effective_clock_mode: None,
+            group_comparison_error_us: None,
+            playout_sampled: None,
         }
     }
 
@@ -342,13 +381,28 @@ impl HealthReport {
         self
     }
 
+    pub fn with_clock_uncertainty(mut self, uncertainty_us: Option<u32>) -> Self {
+        self.clock_uncertainty_us = uncertainty_us;
+        self
+    }
+
+    /// Keep the legacy HealthReport shape for a peer without the playout telemetry capability.
+    pub fn without_playout_telemetry(mut self) -> Self {
+        self.audio_device_drift_ppm = None;
+        self.playout_deadline_misses = None;
+        self.effective_clock_mode = None;
+        self.group_comparison_error_us = None;
+        self.playout_sampled = None;
+        self
+    }
+
     pub fn total_playout_queue_ms(&self) -> u32 {
         self.buffer_depth_ms.saturating_add(self.output_buffer_ms)
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self> {
         let mut r = WireRead::new(payload);
-        Ok(Self {
+        let mut report = Self {
             underrun_count: r.read_u32()?,
             overrun_count: r.read_u32()?,
             stale_drop_count: r.read_u32()?,
@@ -389,11 +443,62 @@ impl HealthReport {
             resample_ratio_ppm_commanded: if r.remaining() >= 4 { r.read_i32()? } else { 0 },
             resample_ratio_ppm_applied: if r.remaining() >= 4 { r.read_i32()? } else { 0 },
             arq_fec_combined_recovery_pct: if r.remaining() >= 2 { r.read_u16()? } else { 0 },
-        })
+            clock_uncertainty_us: if r.remaining() >= 4 {
+                Some(r.read_u32()?)
+            } else {
+                None
+            },
+            audio_device_drift_ppm: None,
+            playout_deadline_misses: None,
+            effective_clock_mode: None,
+            group_comparison_error_us: None,
+            playout_sampled: None,
+        };
+        report.decode_playout_extension(&mut r)?;
+        Ok(report)
+    }
+
+    fn decode_playout_extension(&mut self, r: &mut WireRead<'_>) -> Result<()> {
+        if r.remaining() < 8 || r.read_slice(4)? != PLAYOUT_EXTENSION_MAGIC {
+            return Ok(());
+        }
+        let version = r.read_u16()?;
+        let size = r.read_u16()?;
+        let clock_slot = self.clock_uncertainty_us;
+        self.clock_uncertainty_us = clock_slot.filter(|value| *value != UNKNOWN_CLOCK_UNCERTAINTY);
+        if version != PLAYOUT_EXTENSION_VERSION
+            || size != PLAYOUT_EXTENSION_SIZE
+            || r.remaining() < usize::from(size)
+        {
+            return Ok(());
+        }
+
+        let mut body = WireRead::new(r.read_slice(usize::from(size))?);
+        let flags = body.read_u16()?;
+        let mode = body.read_u16()?;
+        let drift = body.read_i32()?;
+        let misses = body.read_u32()?;
+        let group_error = body.read_i64()?;
+        self.clock_uncertainty_us = clock_slot.filter(|_| flags & HAS_CLOCK_UNCERTAINTY != 0);
+        self.audio_device_drift_ppm = (flags & HAS_DEVICE_DRIFT != 0).then_some(drift);
+        self.playout_deadline_misses = (flags & HAS_DEADLINE_MISSES != 0).then_some(misses);
+        if flags & HAS_CLOCK_MODE != 0 {
+            self.effective_clock_mode = match mode {
+                1 => Some(SyncMode::Native),
+                2 => Some(SyncMode::System),
+                3 => Some(SyncMode::PtpSoftware),
+                4 => Some(SyncMode::PtpHardware),
+                _ => None,
+            };
+        }
+        self.group_comparison_error_us = (flags & HAS_GROUP_ERROR != 0).then_some(group_error);
+        self.playout_sampled =
+            (flags & HAS_PLAYOUT_SAMPLES != 0).then_some(flags & PLAYOUT_SAMPLED != 0);
+        Ok(())
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = WireWrite::with_capacity(154);
+        let mut w = WireWrite::with_capacity(174);
         w.write_u32(self.underrun_count);
         w.write_u32(self.overrun_count);
         w.write_u32(self.stale_drop_count);
@@ -426,7 +531,54 @@ impl HealthReport {
         w.write_i32(self.resample_ratio_ppm_commanded);
         w.write_i32(self.resample_ratio_ppm_applied);
         w.write_u16(self.arq_fec_combined_recovery_pct);
+        self.encode_playout_extension(&mut w);
         w.finish()
+    }
+
+    fn encode_playout_extension(&self, w: &mut WireWrite) {
+        let fields = [
+            (self.audio_device_drift_ppm.is_some(), HAS_DEVICE_DRIFT),
+            (self.playout_deadline_misses.is_some(), HAS_DEADLINE_MISSES),
+            (self.effective_clock_mode.is_some(), HAS_CLOCK_MODE),
+            (self.group_comparison_error_us.is_some(), HAS_GROUP_ERROR),
+            (self.playout_sampled.is_some(), HAS_PLAYOUT_SAMPLES),
+            (self.playout_sampled == Some(true), PLAYOUT_SAMPLED),
+        ];
+        let flags = fields
+            .into_iter()
+            .filter(|(present, _)| *present)
+            .fold(0, |flags, (_, bit)| flags | bit);
+        if flags == 0 {
+            if let Some(uncertainty_us) = self.clock_uncertainty_us {
+                w.write_u32(uncertainty_us);
+            }
+            return;
+        }
+
+        // Keep the Phase 5 clock slot at its fixed offset. The tagged extension
+        // owns its presence bit, so all u32 values still round-trip when present.
+        w.write_u32(
+            self.clock_uncertainty_us
+                .unwrap_or(UNKNOWN_CLOCK_UNCERTAINTY),
+        );
+        w.write_raw(PLAYOUT_EXTENSION_MAGIC);
+        w.write_u16(PLAYOUT_EXTENSION_VERSION);
+        w.write_u16(PLAYOUT_EXTENSION_SIZE);
+        w.write_u16(if self.clock_uncertainty_us.is_some() {
+            flags | HAS_CLOCK_UNCERTAINTY
+        } else {
+            flags
+        });
+        w.write_u16(match self.effective_clock_mode {
+            Some(SyncMode::Native) => 1,
+            Some(SyncMode::System) => 2,
+            Some(SyncMode::PtpSoftware) => 3,
+            Some(SyncMode::PtpHardware) => 4,
+            None => 0,
+        });
+        w.write_i32(self.audio_device_drift_ppm.unwrap_or_default());
+        w.write_u32(self.playout_deadline_misses.unwrap_or_default());
+        w.write_i64(self.group_comparison_error_us.unwrap_or_default());
     }
 }
 
@@ -502,7 +654,8 @@ mod tests {
             .with_sync_metrics(-1_234, 567, -667, 320)
             .with_playout_error(900, 1_800, 2_700, 1_500, 4_200)
             .with_resample_metrics(45, 42)
-            .with_arq_fec_recovery_pct(9_876);
+            .with_arq_fec_recovery_pct(9_876)
+            .with_clock_uncertainty(Some(1_300));
         let decoded = HealthReport::decode(&original.encode()).unwrap();
 
         assert_eq!(decoded.clock_offset_us, -1_234);
@@ -517,6 +670,14 @@ mod tests {
         assert_eq!(decoded.resample_ratio_ppm_commanded, 45);
         assert_eq!(decoded.resample_ratio_ppm_applied, 42);
         assert_eq!(decoded.arq_fec_combined_recovery_pct, 9_876);
+        assert_eq!(decoded.clock_uncertainty_us, Some(1_300));
+        let bytes = original.encode();
+        assert_eq!(
+            HealthReport::decode(&bytes[..bytes.len() - 4])
+                .unwrap()
+                .clock_uncertainty_us,
+            None
+        );
     }
 
     #[test]
@@ -593,5 +754,59 @@ mod tests {
         assert_eq!(decoded.rtp_sequence_gaps, 0);
         assert_eq!(decoded.rtp_decode_error_count, 0);
         assert_eq!(decoded.rtp_concealed_packets, 0);
+    }
+
+    #[test]
+    fn versioned_playout_tail_decodes_without_clock_uncertainty() {
+        let mut bytes = report(0, 0, 0, 120, 8).encode();
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(b"PHRT");
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&20u16.to_le_bytes());
+        bytes.extend_from_slice(&0b11_1110u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&(-35i32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(-1_200i64).to_le_bytes());
+
+        let decoded = HealthReport::decode(&bytes).unwrap();
+        let json = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(json["audio_device_drift_ppm"], -35);
+        assert_eq!(json["playout_deadline_misses"], 0);
+        assert_eq!(json["effective_clock_mode"], "system");
+        assert_eq!(json["group_comparison_error_us"], -1_200);
+        assert_eq!(json["playout_sampled"], false);
+        assert_eq!(decoded.clock_uncertainty_us, None);
+        assert_eq!(decoded.encode(), bytes);
+
+        let truncated = HealthReport::decode(&bytes[..bytes.len() - 1]).unwrap();
+        let truncated_json = serde_json::to_value(truncated).unwrap();
+        assert!(truncated_json.get("audio_device_drift_ppm").is_none());
+    }
+
+    #[test]
+    fn negotiated_legacy_report_keeps_phase_five_wire_shape() {
+        let original = report(0, 0, 0, 120, 8).with_clock_uncertainty(Some(u32::MAX));
+        let mut extended = original.clone();
+        extended.effective_clock_mode = Some(SyncMode::PtpHardware);
+        extended.playout_sampled = Some(true);
+        extended.playout_deadline_misses = Some(0);
+
+        let decoded = HealthReport::decode(&extended.encode()).unwrap();
+        assert_eq!(decoded.clock_uncertainty_us, Some(u32::MAX));
+        assert_eq!(decoded.effective_clock_mode, Some(SyncMode::PtpHardware));
+        assert_eq!(decoded.playout_sampled, Some(true));
+        assert_eq!(decoded.audio_device_drift_ppm, None);
+        assert_eq!(
+            extended.clone().without_playout_telemetry().encode(),
+            original.encode()
+        );
+
+        extended.clock_uncertainty_us = None;
+        let legacy = extended.without_playout_telemetry().encode();
+        assert_eq!(legacy, original.with_clock_uncertainty(None).encode());
+        let decoded = HealthReport::decode(&legacy).unwrap();
+        assert_eq!(decoded.playout_sampled, None);
+        assert_eq!(decoded.clock_uncertainty_us, None);
     }
 }

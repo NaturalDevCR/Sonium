@@ -166,6 +166,8 @@ pub enum AnnouncementError {
     NotFound(String),
     #[error("invalid lifecycle transition")]
     InvalidLifecycle,
+    #[error("presentation clock is unavailable")]
+    ClockUnavailable,
 }
 
 #[derive(Debug, Default)]
@@ -430,6 +432,20 @@ impl AnnouncementCoordinator {
             transitions.push(transition);
         }
         Ok(transitions)
+    }
+
+    pub(crate) fn cancel_all(&mut self) -> Vec<AnnouncementTransition> {
+        let active: Vec<_> = self
+            .records
+            .values()
+            .filter(|record| !record.lifecycle.terminal())
+            .map(|record| record.id.clone())
+            .collect();
+        active
+            .into_iter()
+            .filter_map(|id| self.cancel(&id).ok())
+            .flatten()
+            .collect()
     }
 
     pub fn expire(&mut self, now_ms: i64) -> Vec<AnnouncementTransition> {

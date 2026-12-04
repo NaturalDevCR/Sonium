@@ -12,7 +12,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, warn};
 
-use sonium_sync::time_provider::now_us;
+use sonium_control::ServerState;
 use sonium_transport::arq::{
     detect_packet_type, encode_time_echo, ArqPacketType, NackPacket, ARQ_MAGIC_TIME_PROBE,
     TIME_PROBE_SIZE,
@@ -65,18 +65,31 @@ impl NackRouter {
     ///
     /// Reads from the shared UDP socket, classifies packets, and routes
     /// NACKs to the appropriate session.
-    pub fn spawn_recv_loop(self, socket: Arc<UdpSocket>) -> tokio::task::JoinHandle<()> {
+    pub fn spawn_recv_loop(
+        self,
+        socket: Arc<UdpSocket>,
+        state: Arc<ServerState>,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
             loop {
                 match socket.recv_from(&mut buf).await {
                     Ok((n, peer)) => {
+                        let epoch = state.presentation_epoch();
+                        if !epoch.is_usable() {
+                            continue;
+                        }
                         let data = &buf[..n];
 
                         // Time-probe: echo back immediately with server receive timestamp.
                         // Works for both RTP and ARQ sessions — no SSRC routing needed.
                         if data.len() >= TIME_PROBE_SIZE && data[0] == ARQ_MAGIC_TIME_PROBE {
-                            let t_server_recv_us = now_us();
+                            if !epoch.group_servo {
+                                continue;
+                            }
+                            let Some(t_server_recv_us) = epoch.media_now_us() else {
+                                break;
+                            };
                             let seq = u16::from_le_bytes([data[1], data[2]]);
                             let t_sent_us =
                                 i64::from_le_bytes(data[3..11].try_into().unwrap_or([0u8; 8]));
