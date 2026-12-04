@@ -27,11 +27,7 @@ reference reading paired with a local monotonic observation and separately
 provides the current time used for playback scheduling. The wall-clock
 scheduling path can still be affected by wall-clock steps.
 
-GroupSync broadcasts every 100 ms. The server derives its target from the
-median of the group's reported native offsets, and clients make bounded
-playback adjustments after the filter has collected enough observations.
-GroupSync's playback adjustment is applied once in the scheduling path and
-excluded from the reference reading.
+Native clients schedule using their own measured offset to the server.
 
 The output device's sample clock runs independently. CPAL playback maintains
 prefill, handles underruns, and uses format-dependent drift correction. The
@@ -55,7 +51,7 @@ round trip to check alignment within ±20 ms. Probe results qualify the
 timeline without changing the client's offset. Existing native clients still
 use Sonium's time exchange with a system-mode server. Updated native clients
 also use the exchange on the same host when they receive the system clock
-marker. The GroupSync offset servo runs only on native-mode servers.
+marker.
 
 Presentation time advances from a local monotonic clock. A monitoring task
 samples wall time and applies bounded corrections of up to 500 µs per
@@ -235,7 +231,7 @@ until it fails or the process restarts.
 
 The native fallback server anchors a new monotonic Unix timeline. Native
 clients can map to that timeline even when their OS clock offsets differ.
-Only the ordinary native server emits GroupSync or UDP time echoes.
+Only the ordinary native server emits UDP time echoes.
 A direct-clock client that cannot qualify the server timeline tries its
 own authorized alternatives on a new connection. The server does not
 instruct a client to change its clock provider.
@@ -303,3 +299,11 @@ loss or asymmetry. Use the per-client latency offset to compensate for a
 consistent output delay, such as a Bluetooth sink, after measuring it.
 
 [Linux clock discipline interface](https://man7.org/linux/man-pages/man2/adjtimex.2.html)
+
+## GroupSync (legacy, telemetry only)
+
+Since 0.1.93 the server no longer broadcasts `GroupSync` and clients ignore it.
+Earlier releases asked every client to pull its clock offset towards the median
+of the group, which re-introduced the clock differences that the NTP-style
+exchange removes. Each client now plays on its own measured server offset, which
+is what keeps a group in sync.

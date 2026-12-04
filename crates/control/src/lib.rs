@@ -21,6 +21,7 @@ pub mod clock_status;
 pub mod config_api;
 pub mod config_transition;
 pub mod discovery;
+pub mod media;
 pub mod persistence;
 pub mod presentation_clock;
 pub mod state;

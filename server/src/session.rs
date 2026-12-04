@@ -659,7 +659,7 @@ async fn session_loop(
         }
     }
 
-    let init_vol = state.get_volume(client_id).unwrap_or((100, false));
+    let init_vol = state.effective_volume(client_id).unwrap_or((100, false));
     let init_client = state.get_client(client_id);
     let init_latency = init_client.as_ref().map(|c| c.latency_ms).unwrap_or(0);
     let init_observability = init_client
@@ -782,6 +782,13 @@ async fn session_loop(
     metrics::observe_active_transport(client_id, session_generation, &effective_mode.to_string());
 
     let mut audio_rx: Option<broadcast::Receiver<AudioFrame>> = bc.as_ref().map(|b| b.subscribe());
+    // Music receiver kept alive while a ducked announcement stream plays.
+    let mut shadow_rx: Option<(String, broadcast::Receiver<AudioFrame>)> = None;
+    // Timestamp of the last forwarded chunk; frames at or before it are
+    // skipped after a seamless switch so nothing plays twice.
+    let mut last_forwarded_ts: Option<i64> = None;
+    // After a seamless switch: drop every chunk at or before this timestamp.
+    let mut drop_through_ts: Option<i64> = None;
     let mut events_rx = state.events().subscribe();
     let mut announcement_rx = state.subscribe_announcement_controls();
     let mut announcement_queue = AnnouncementControlQueue::new(ctrl_tx.clone());
@@ -802,11 +809,11 @@ async fn session_loop(
     let read_task = tokio::spawn(socket_reader(reader, incoming_tx));
     let mut health_tracker = HealthTransitionTracker::default();
 
-    // Group sync broadcast: shared timeline for multi-room sync.
-    // 100 ms interval (was 500 ms) keeps group convergence under 1 s with
-    // the adaptive nudge in TimeProvider::nudge_group_offset.
-    let mut group_sync_tick = tokio::time::interval(tokio::time::Duration::from_millis(100));
-    group_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Note: the server intentionally no longer broadcasts GroupSync. Earlier
+    // releases asked every client to pull its clock offset towards the group
+    // median, which undoes per-client clock sync. Without GroupSync messages,
+    // older clients keep a zero group offset and play on their own measured
+    // server offset, which is what keeps a group in sync.
 
     // ── Spawn the dedicated writer task ──────────────────────────────
     let audio_write_task = if let Some(media) = udp_media {
@@ -915,6 +922,18 @@ async fn session_loop(
                 }
                 match frame {
                     Ok(f) if f.epoch == epoch.id => {
+                        if let Some(ts) = wire_chunk_timestamp_us(&f.wire_bytes) {
+                            if let Some(through) = drop_through_ts {
+                                if ts <= through {
+                                    continue;
+                                }
+                                drop_through_ts = None;
+                            }
+                            if already_forwarded(last_forwarded_ts, ts) {
+                                continue;
+                            }
+                            last_forwarded_ts = Some(ts);
+                        }
                         if audio_tx.try_send(f.wire_bytes.clone()).is_err() {
                             let queue_cap = audio_tx.max_capacity();
                             warn!(%peer, queue_cap, "Audio queue FULL — frame dropped (client cannot consume)");
@@ -1002,10 +1021,8 @@ async fn session_loop(
                             break Err(anyhow::anyhow!("announcement control queue saturated"));
                         }
                         group_id = new_gid.clone();
-                        // Look up the stream assigned to the new group.
-                        if let Some(new_sid) = state.get_group(&new_gid)
-                            .map(|g| g.stream_id.clone())
-                        {
+                        // Look up the stream for the new group (or an active media override).
+                        if let Some(new_sid) = state.client_stream_id(client_id) {
                             if let Err(error) = switch_stream(
                                 &ctrl_tx, &registry,
                                 &mut audio_rx, &mut stream_id, &mut bc,
@@ -1021,6 +1038,8 @@ async fn session_loop(
                     Ok(Event::GroupStreamChanged { group_id: gid, stream_id: new_sid })
                         if gid == group_id =>
                     {
+                        // An active media override keeps priority over the group stream.
+                        let new_sid = state.client_stream_id(client_id).unwrap_or(new_sid);
                         if let Err(error) = switch_stream(
                             &ctrl_tx, &registry,
                             &mut audio_rx, &mut stream_id, &mut bc,
@@ -1063,6 +1082,8 @@ async fn session_loop(
                     Ok(Event::VolumeChanged { client_id: cid, volume, muted })
                         if cid == client_id =>
                     {
+                        // A temporary announcement volume wins until the media ends.
+                        let (volume, muted) = state.effective_volume(client_id).unwrap_or((volume, muted));
                         let c = state.get_client(client_id);
                         let lat = c.as_ref().map(|c| c.latency_ms).unwrap_or(0);
                         let obs = c.as_ref().map(|c| c.observability_enabled).unwrap_or(false);
@@ -1076,7 +1097,7 @@ async fn session_loop(
                     Ok(Event::LatencyChanged { client_id: cid, latency_ms })
                         if cid == client_id =>
                     {
-                        let (vol, muted) = state.get_volume(client_id).unwrap_or((100, false));
+                        let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
                         let obs = state.get_client(client_id).map(|c| c.observability_enabled).unwrap_or(false);
                         let (eq, en) = state.get_stream_eq(&stream_id).unwrap_or_default();
                         if let Err(error) = send_server_settings_via_channel(&ctrl_tx, current_buffer_ms, vol, muted, latency_ms, eq, en, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
@@ -1094,7 +1115,7 @@ async fn session_loop(
                     Ok(Event::StreamEqChanged { stream_id: sid, eq_bands, enabled })
                         if sid == stream_id =>
                     {
-                        let (vol, muted) = state.get_volume(client_id).unwrap_or((100, false));
+                        let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
                         let c = state.get_client(client_id);
                         let lat = c.as_ref().map(|c| c.latency_ms).unwrap_or(0);
                         let obs = c.as_ref().map(|c| c.observability_enabled).unwrap_or(false);
@@ -1104,45 +1125,37 @@ async fn session_loop(
                         debug!(%peer, stream_id, "Stream EQ settings pushed to client");
                     }
 
+                    Ok(Event::MediaStarted { media })
+                        if media.client_ids.iter().any(|c| c == client_id) =>
+                    {
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                            break Err(error);
+                        }
+                    }
+
+                    Ok(Event::MediaFinished { client_ids, .. })
+                        if client_ids.iter().any(|c| c == client_id) =>
+                    {
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                            break Err(error);
+                        }
+                    }
+
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!(%peer, dropped = n, "Event bus lagged");
+                        // Events may have been missed: resynchronise the stream.
+                        if let Some(sid) = state.client_stream_id(client_id) {
+                            if sid != stream_id {
+                                if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                            break Err(error);
+                        }
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
 
-            // ── Group sync broadcast ──────────────────────────────────────
-            _ = group_sync_tick.tick(), if epoch.group_servo => {
-                let server_now_us = epoch.now_us();
-                // Compute the target group offset as the median of all connected
-                // clients' NTP clock offsets in this group.  Every client should
-                // converge its total offset (NTP + group) to this value.
-                let target_offset = state.group_median_clock_offset_us(&group_id);
-                let group_offset_us = target_offset.unwrap_or(0);
-                let gs = sonium_protocol::messages::GroupSync::new(
-                    server_now_us,
-                    group_offset_us,
-                    0, // rate_ppm: future drift correction
-                    0.0, // source_quality: will be populated from chrony status when available
-                );
-                let mut hdr = MessageHeader::new(MessageType::GroupSync, 24);
-                hdr.id = next_id();
-                hdr.refers_to = target_offset.and_then(|_| {
-                    state.group_timing_revision(client_id, session_generation, &group_id)
-                }).unwrap_or(0);
-                match queue_control_frame(
-                    &ctrl_tx,
-                    Message::GroupSync(gs).encode_with_header(hdr),
-                ) {
-                    Ok(ControlQueueResult::Enqueued) => {
-                        tracing::trace!(%peer, server_now_us, group_offset_us, "GroupSync broadcast");
-                    }
-                    Ok(ControlQueueResult::Coalesced) => {
-                        tracing::trace!(%peer, "GroupSync coalesced while control queue is full");
-                    }
-                    Err(error) => break Err(error),
-                }
-            }
         }
     };
 
@@ -1156,6 +1169,104 @@ async fn session_loop(
         nack_router.unregister(ssrc).await;
     }
     result
+}
+
+/// Move the session to the client's effective stream after a media
+/// override started or ended, and push the (possibly temporary) volume.
+#[allow(clippy::too_many_arguments)]
+fn media_switch(
+    state: &Arc<ServerState>,
+    client_id: &str,
+    ctrl_tx: &mpsc::Sender<Vec<u8>>,
+    registry: &Arc<BroadcasterRegistry>,
+    audio_rx: &mut Option<broadcast::Receiver<AudioFrame>>,
+    stream_id: &mut String,
+    bc: &mut Option<Arc<crate::broadcaster::Broadcaster>>,
+    current_buffer_ms: &mut u32,
+    cfg: &ServerConfig,
+    effective_mode: &TransportMode,
+    server_udp_port: u16,
+    shadow: &mut Option<(String, broadcast::Receiver<AudioFrame>)>,
+    last_ts: &mut Option<i64>,
+    drop_through: &mut Option<i64>,
+) -> anyhow::Result<()> {
+    let Some(target) = state.client_stream_id(client_id) else {
+        return Ok(());
+    };
+    let into_duck = target != *stream_id
+        && state.duck_stream_base(&target).as_deref() == Some(stream_id.as_str());
+    let back_from_duck = shadow.as_ref().is_some_and(|(sid, _)| *sid == target);
+    let target_bc = lookup(registry, &target);
+
+    if into_duck && target_bc.is_some() {
+        // Ducked announcement: same codec and timeline as the music stream, so
+        // no CodecHeader (the client keeps its decoder and buffer). Keep the
+        // music receiver buffering to switch back without a gap.
+        info!(old = %stream_id, new = %target, "Seamless switch to ducked media stream");
+        if let Some(rx) = audio_rx.take() {
+            *shadow = Some((stream_id.clone(), rx));
+        }
+        *audio_rx = target_bc.as_ref().map(|b| b.subscribe());
+        *stream_id = target.clone();
+        *bc = target_bc;
+        *drop_through = *last_ts;
+    } else if back_from_duck {
+        info!(old = %stream_id, new = %target, "Seamless switch back from ducked media stream");
+        if let Some((_, rx)) = shadow.take() {
+            *audio_rx = Some(rx);
+        }
+        *stream_id = target.clone();
+        *bc = target_bc;
+        // The kept music receiver holds everything published meanwhile:
+        // skip all of it up to what the client already got.
+        *drop_through = *last_ts;
+    } else {
+        *shadow = None;
+        *last_ts = None;
+        *drop_through = None;
+        switch_stream(ctrl_tx, registry, audio_rx, stream_id, bc, &target)?;
+    }
+    *current_buffer_ms = bc
+        .as_ref()
+        .map(|x| x.buffer_ms)
+        .unwrap_or(cfg.server.audio.buffer_ms);
+
+    let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
+    let c = state.get_client(client_id);
+    let lat = c.as_ref().map(|c| c.latency_ms).unwrap_or(0);
+    let obs = c.as_ref().map(|c| c.observability_enabled).unwrap_or(false);
+    // A ducked stream keeps the EQ of the music it is mixed from.
+    let eq_stream = state
+        .duck_stream_base(stream_id)
+        .unwrap_or_else(|| stream_id.clone());
+    let (eq, en) = state.get_stream_eq(&eq_stream).unwrap_or_default();
+    send_server_settings_via_channel(
+        ctrl_tx,
+        *current_buffer_ms,
+        vol,
+        muted,
+        lat,
+        eq,
+        en,
+        obs,
+        effective_mode.to_string(),
+        server_udp_port,
+        cfg.server.audio.output_prefill_ms,
+    )
+}
+
+/// Server timestamp (µs) of an encoded `WireChunk` message.
+fn wire_chunk_timestamp_us(wire: &[u8]) -> Option<i64> {
+    let ts = wire.get(HEADER_SIZE..HEADER_SIZE + 8)?;
+    let sec = i32::from_le_bytes(ts[0..4].try_into().ok()?);
+    let usec = i32::from_le_bytes(ts[4..8].try_into().ok()?);
+    Some(i64::from(sec) * 1_000_000 + i64::from(usec))
+}
+
+/// `true` for a chunk already covered by what was forwarded (seamless
+/// stream switches). Large backward jumps (wall-clock steps) pass through.
+fn already_forwarded(last_ts: Option<i64>, ts: i64) -> bool {
+    matches!(last_ts, Some(last) if ts <= last && last - ts < 2_000_000)
 }
 
 /// Re-subscribe to a different stream broadcaster and notify the client.

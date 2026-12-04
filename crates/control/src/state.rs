@@ -26,6 +26,7 @@ use crate::announcements::{
     AnnouncementLimits, AnnouncementRecord, AnnouncementTransition,
 };
 use crate::clock_status::ClockStatus;
+use crate::media::{MediaSession, PlayMediaRequest};
 use crate::persistence::{PersistedClient, PersistedGroup, PersistedStream, PersistenceStore};
 use crate::presentation_clock::PresentationEpoch;
 use crate::ws::EventBus;
@@ -223,6 +224,27 @@ pub struct ServerState {
     timezone: parking_lot::RwLock<Option<String>>,
     presentation: RwLock<Arc<PresentationEpoch>>,
     clock_status: RwLock<ClockStatus>,
+    /// Active one-shot media playbacks and per-client stream overrides.
+    media: RwLock<MediaState>,
+    /// Channel to the audio server's media worker (set at startup).
+    media_backend: parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<PlayMediaRequest>>>,
+}
+
+/// Runtime-only one-shot media state (never persisted).
+#[derive(Default)]
+struct MediaState {
+    sessions: HashMap<String, MediaSession>,
+    /// client_id → the media playback and temporary stream it receives.
+    overrides: HashMap<String, MediaRoute>,
+    /// Ducked (mixed) stream id → the music stream it is derived from.
+    /// Switching between the two is seamless (same codec and timeline).
+    duck_bases: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+struct MediaRoute {
+    media_id: String,
+    stream_id: String,
 }
 
 impl ServerState {
@@ -380,6 +402,8 @@ impl ServerState {
                 SyncMode::Native,
                 None,
             ))),
+            media: RwLock::new(MediaState::default()),
+            media_backend: parking_lot::Mutex::new(None),
         }
     }
 
@@ -1105,11 +1129,15 @@ impl ServerState {
         }
         if let Some(g) = groups.get_mut(group_id) {
             g.stream_id = stream_id.into();
+            let members = g.client_ids.clone();
+            drop(groups);
+            // Picking a source explicitly interrupts any announcement/media
+            // playing on this group.
+            self.release_media_clients(&members);
             self.events.emit(crate::ws::Event::GroupStreamChanged {
                 group_id: group_id.into(),
                 stream_id: stream_id.into(),
             });
-            drop(groups);
             self.persist();
             true
         } else {
@@ -1335,11 +1363,200 @@ impl ServerState {
         self.groups.read().get(id).cloned()
     }
 
-    /// Returns the stream_id currently assigned to a client's group.
+    /// Returns the stream a client should currently receive: an active
+    /// one-shot media override, otherwise its group's stream.
     pub fn client_stream_id(&self, client_id: &str) -> Option<String> {
+        if let Some(route) = self.media.read().overrides.get(client_id) {
+            return Some(route.stream_id.clone());
+        }
+        self.client_group_stream_id(client_id)
+    }
+
+    /// Returns the stream_id assigned to a client's group (ignoring overrides).
+    pub fn client_group_stream_id(&self, client_id: &str) -> Option<String> {
         let group_id = self.clients.read().get(client_id)?.group_id.clone();
         let stream_id = self.groups.read().get(&group_id)?.stream_id.clone();
         Some(stream_id)
+    }
+
+    /// Volume/mute to send to a client, honouring a temporary media volume.
+    pub fn effective_volume(&self, client_id: &str) -> Option<(u8, bool)> {
+        {
+            let media = self.media.read();
+            if let Some(volume) = media
+                .overrides
+                .get(client_id)
+                .and_then(|route| media.sessions.get(&route.media_id))
+                .and_then(|s| s.volume)
+            {
+                return Some((volume, false));
+            }
+        }
+        self.get_volume(client_id)
+    }
+
+    // ── One-shot media ────────────────────────────────────────────────────
+
+    /// Install the audio server's media worker channel.
+    pub fn set_media_backend(&self, tx: tokio::sync::mpsc::Sender<PlayMediaRequest>) {
+        *self.media_backend.lock() = Some(tx);
+    }
+
+    /// Channel to the media worker, if the audio server provides one.
+    pub fn media_backend(&self) -> Option<tokio::sync::mpsc::Sender<PlayMediaRequest>> {
+        self.media_backend.lock().clone()
+    }
+
+    /// Start routing `session.client_ids` to the media stream `session.id`.
+    /// Clients already playing other media are moved to this one.
+    pub fn begin_media(&self, session: MediaSession) {
+        let routes = session
+            .client_ids
+            .iter()
+            .map(|c| (c.clone(), session.id.clone()))
+            .collect();
+        self.begin_media_routed(session, routes, Vec::new());
+    }
+
+    /// Start a media playback with an explicit client → stream routing.
+    ///
+    /// `duck_bases` lists ducked (mixed) streams and the music stream each
+    /// one is derived from; sessions switch between them without resetting
+    /// the client's decoder or buffer.
+    pub fn begin_media_routed(
+        &self,
+        session: MediaSession,
+        routes: Vec<(String, String)>,
+        duck_bases: Vec<(String, String)>,
+    ) {
+        let mut superseded: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut media = self.media.write();
+            for (stream_id, base) in duck_bases {
+                media.duck_bases.insert(stream_id, base);
+            }
+            for (cid, stream_id) in routes {
+                let route = MediaRoute {
+                    media_id: session.id.clone(),
+                    stream_id,
+                };
+                if let Some(previous) = media.overrides.insert(cid.clone(), route) {
+                    if previous.media_id != session.id {
+                        superseded.entry(previous.media_id).or_default().push(cid);
+                    }
+                }
+            }
+            for (previous, cids) in &superseded {
+                if let Some(prev) = media.sessions.get_mut(previous) {
+                    prev.client_ids.retain(|c| !cids.contains(c));
+                }
+            }
+            media.sessions.insert(session.id.clone(), session.clone());
+        }
+        self.events
+            .emit(crate::ws::Event::MediaStarted { media: session });
+    }
+
+    /// End a media playback, returning its clients to their group streams.
+    pub fn end_media(&self, media_id: &str) -> bool {
+        let released = {
+            let mut media = self.media.write();
+            let existed = media.sessions.remove(media_id).is_some();
+            let mut released = Vec::new();
+            media.overrides.retain(|cid, route| {
+                if route.media_id == media_id {
+                    released.push(cid.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !existed && released.is_empty() {
+                return false;
+            }
+            released
+        };
+        self.events.emit(crate::ws::Event::MediaFinished {
+            media_id: media_id.into(),
+            client_ids: released,
+        });
+        true
+    }
+
+    /// Forget the ducked streams of a finished playback (after its clients
+    /// have switched back).
+    pub fn forget_duck_streams(&self, stream_ids: &[String]) {
+        let mut media = self.media.write();
+        for sid in stream_ids {
+            media.duck_bases.remove(sid);
+        }
+    }
+
+    /// Stop any media playing on these clients (e.g. the user picked a new
+    /// source). The media worker ends a playback once no clients remain.
+    pub fn release_media_clients(&self, client_ids: &[String]) {
+        let mut released: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut media = self.media.write();
+            for cid in client_ids {
+                if let Some(route) = media.overrides.remove(cid) {
+                    released
+                        .entry(route.media_id)
+                        .or_default()
+                        .push(cid.clone());
+                }
+            }
+            for (mid, cids) in &released {
+                if let Some(session) = media.sessions.get_mut(mid) {
+                    session.client_ids.retain(|c| !cids.contains(c));
+                }
+            }
+        }
+        for (media_id, client_ids) in released {
+            self.events.emit(crate::ws::Event::MediaFinished {
+                media_id,
+                client_ids,
+            });
+        }
+    }
+
+    /// Number of clients still routed to a media playback.
+    pub fn media_client_count(&self, media_id: &str) -> usize {
+        self.media
+            .read()
+            .overrides
+            .values()
+            .filter(|route| route.media_id == media_id)
+            .count()
+    }
+
+    /// Number of clients currently routed to a temporary media stream.
+    pub fn media_stream_client_count(&self, stream_id: &str) -> usize {
+        self.media
+            .read()
+            .overrides
+            .values()
+            .filter(|route| route.stream_id == stream_id)
+            .count()
+    }
+
+    /// The music stream a ducked media stream is mixed from, if any.
+    pub fn duck_stream_base(&self, stream_id: &str) -> Option<String> {
+        self.media.read().duck_bases.get(stream_id).cloned()
+    }
+
+    /// Media playback currently routed to a client, if any.
+    pub fn client_media_id(&self, client_id: &str) -> Option<String> {
+        self.media
+            .read()
+            .overrides
+            .get(client_id)
+            .map(|route| route.media_id.clone())
+    }
+
+    /// All active media playbacks.
+    pub fn all_media(&self) -> Vec<MediaSession> {
+        self.media.read().sessions.values().cloned().collect()
     }
 
     /// Register a new stream in the state (idempotent — updates status if already exists).
@@ -1499,6 +1716,65 @@ mod tests {
 
     fn connect(s: &ServerState, id: &str) {
         s.client_connected(id, "pi", "Sonium", "linux", "aarch64", addr(), 2);
+    }
+
+    fn media(id: &str, clients: &[&str], volume: Option<u8>) -> MediaSession {
+        MediaSession {
+            id: id.into(),
+            url: "http://example.com/a.mp3".into(),
+            client_ids: clients.iter().map(|c| c.to_string()).collect(),
+            volume,
+            mode: Default::default(),
+            started_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn media_overrides_stream_and_volume_until_it_ends() {
+        let s = state();
+        connect(&s, "a");
+        connect(&s, "b");
+        s.set_volume("a", 70, true);
+        s.begin_media(media("m1", &["a"], Some(35)));
+
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("m1"));
+        assert_eq!(s.client_stream_id("b").as_deref(), Some("default"));
+        assert_eq!(s.client_group_stream_id("a").as_deref(), Some("default"));
+        assert_eq!(s.effective_volume("a"), Some((35, false)));
+        // The stored (persisted) volume is untouched.
+        assert_eq!(s.get_volume("a"), Some((70, true)));
+        assert_eq!(s.media_client_count("m1"), 1);
+
+        assert!(s.end_media("m1"));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+        assert_eq!(s.effective_volume("a"), Some((70, true)));
+        assert!(s.all_media().is_empty());
+        assert!(!s.end_media("m1"));
+    }
+
+    #[test]
+    fn newer_media_supersedes_older_for_shared_clients() {
+        let s = state();
+        connect(&s, "a");
+        connect(&s, "b");
+        s.begin_media(media("m1", &["a", "b"], None));
+        s.begin_media(media("m2", &["b"], None));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("m1"));
+        assert_eq!(s.client_stream_id("b").as_deref(), Some("m2"));
+        assert_eq!(s.media_client_count("m1"), 1);
+        // Ending the older media must not release the newer one's client.
+        s.end_media("m1");
+        assert_eq!(s.client_stream_id("b").as_deref(), Some("m2"));
+    }
+
+    #[test]
+    fn selecting_a_group_source_interrupts_media() {
+        let s = state();
+        connect(&s, "a");
+        s.begin_media(media("m1", &["a"], None));
+        assert!(s.set_group_stream("default", "default"));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+        assert_eq!(s.media_client_count("m1"), 0);
     }
 
     #[test]

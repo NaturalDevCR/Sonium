@@ -1,7 +1,9 @@
 mod broadcaster;
 mod clock;
 mod control_server;
+mod duck;
 mod encoder;
+mod media;
 mod metrics;
 mod nack_router;
 mod session;
@@ -159,9 +161,12 @@ async fn run(cli: Cli, transition: Option<&ConfigTransition>) -> anyhow::Result<
         .parse()
         .expect("validated server.control_bind must be an IP address");
 
+    // `Path::new("sonium.toml").parent()` is `Some("")`; treat it as the
+    // current directory so relative config paths (the default) work.
     let config_dir = cli
         .config
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let log_path = config_dir.join("sonium.log");
@@ -343,6 +348,13 @@ async fn run(cli: Cli, transition: Option<&ConfigTransition>) -> anyhow::Result<
         );
         drop((cancel, handle));
     }
+
+    // ── One-shot media worker (announcements / TTS / play_media) ─────────
+    state.set_media_backend(media::spawn_worker(
+        registry.clone(),
+        state.clone(),
+        cfg.clone(),
+    ));
 
     // ── Heartbeat task (pushes uptime to connected web UIs every 5 s) ─────
     {

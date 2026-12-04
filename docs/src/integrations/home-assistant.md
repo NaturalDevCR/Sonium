@@ -83,17 +83,81 @@ data:
   resume: true
 ```
 
-Sonium also accepts the Home Assistant/Music Assistant announcement convention
-on its group and client entities: invoke `media_player.play_media` with
-`announce: true`, a `media_content_id` that is an `http`, `https`, or `media`
-URI, and optional `extra` metadata (`priority`, `duck`, `release_ms`,
-`max_duration_ms`, `resume`, and `idempotency_key`). An idempotency key is
-generated when omitted, so automations that need retry-safe behaviour should
-provide one explicitly.
+Home Assistant's own announcement convention (`media_player.play_media` with
+`announce: true`, used by `tts.speak` and Music Assistant) plays the audio
+directly, as described below.
 
-Sonium schedules the request and expires it after `max_duration_ms`; it does
-not implement or depend on the Sendspin protocol. In this release the control
-plane and synchronized ducking are implemented, but clients do not yet fetch
-and decode `source` directly; provide announcement audio through an existing
-Sonium stream/source. Direct URI playback remains a follow-up. Cancellation is
-available as `sonium.cancel_announcement` with the server announcement ID.
+### Playing announcements, TTS and URLs (0.1.93+)
+
+`media_player.play_media` (with or without `announce: true`), `tts.speak` and
+the media browser now **play the audio** on the target speaker or zone through
+`POST /api/media/play`, then every speaker returns to its previous source and
+volume. The server decodes the URL with `ffmpeg` (install it on the Sonium
+host; the Docker image includes it), waits for the first decoded audio before
+switching (so a broken URL or slow TTS never interrupts the music), and plays
+it on the normal synchronized timeline. Optional `extra: {volume: 0.0–1.0}`
+(or 0–100) sets a temporary volume. `media_player.media_stop` cancels it, and
+selecting a zone source interrupts it. The Sonium server must be able to reach
+Home Assistant's URL (TTS/media-source links are made absolute with HA's
+internal URL).
+
+```yaml
+action: tts.speak
+target:
+  entity_id: tts.google_translate_en_com
+data:
+  media_player_entity_id: media_player.kitchen
+  message: "Dinner is ready"
+```
+
+```yaml
+action: media_player.play_media
+target:
+  entity_id: media_player.living_room
+data:
+  media_content_id: "http://192.168.1.10:8123/local/doorbell.mp3"
+  media_content_type: music
+  announce: true
+  extra:
+    volume: 0.6
+```
+
+#### Duck or replace, and routing
+
+By default the music keeps playing **under** the announcement (`duck` mode):
+it fades down, the announcement plays on top, and the music fades back up,
+without interrupting playback. Use `replace` mode to silence the music
+completely while the announcement plays. Set the default in `sonium.toml`
+(`[announcements] mode = "duck"` or `"replace"`) and override it per call:
+
+```yaml
+action: media_player.play_media
+target:
+  entity_id: [media_player.kitchen, media_player.patio]   # route to these only
+data:
+  media_content_id: "http://192.168.1.10:8123/local/doorbell.mp3"
+  media_content_type: music
+  announce: true
+  extra:
+    mode: replace          # or duck
+    volume: 0.6            # optional temporary volume
+    duck_db: -24           # duck mode only: how much to lower the music
+    attack_ms: 150         # fade-down time
+    release_ms: 600        # fade-up time
+```
+
+Routing is per call: target any speakers (client players) and/or zones
+(group players). Only those play the announcement; every other zone keeps
+its music untouched. Speakers whose music is idle simply play the
+announcement.
+
+`sonium.play_announcement` keeps its duck-only behaviour: it schedules
+synchronized ducking but does not fetch `source`; provide that audio through an
+existing Sonium stream. Cancellation is available as
+`sonium.cancel_announcement` with the server announcement ID. Sonium does not
+implement or depend on the Sendspin protocol.
+
+Other improvements: zeroconf discovery (`_sonium-http._tcp`), zone volume
+(shifts all speakers, keeps their balance), volume step, transparent re-login
+when the 24 h token expires, and `media_player.join` moves the listed speakers
+into the leader's zone.

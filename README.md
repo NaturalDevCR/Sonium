@@ -29,6 +29,10 @@ music source -> sonium-server -> LAN -> sonium-client -> speaker
 
 ## What Works Today
 
+- **Announcements, TTS and URL playback** (`POST /api/media/play`, Home
+  Assistant `tts.speak` / `play_media` with `announce`): plays once on the
+  target speakers or zones in sync, either ducking the music underneath
+  (default) or replacing it, then resumes the previous source.
 - **Built-in web UI** with control view, admin dashboard, and **real-time sync
   monitor**, refreshed responsive styling, and role-aware routes.
 - **Users, roles, JWT auth**, first-run/admin setup, and role-aware UI.
@@ -245,6 +249,15 @@ changes between releases.
   drop-in compatibility with every Snapcast client/version is not guaranteed.
 
 ### Roadmap Toward Sonos-Class Reliability
+
+**Recently Completed (v0.1.93):**
+- Real announcement/TTS/URL playback with temporary volume and automatic
+  resume; Home Assistant media browser, zone volume, zeroconf, auto re-login.
+- Snapcast-style real-time pacing of stream sources (files, MPD/Mopidy FIFOs,
+  ffmpeg without `-re`, HTTP bursts) with continuous timestamps.
+- Sync fixes: per-client latency now compensates in the right direction
+  (positive = play earlier) and clients keep their own clock offset instead of
+  being pulled to a group median; perceptual, click-free software volume.
 
 **Recently Completed (through v0.1.92):**
 - Stability Phase 1: fail-closed strict configuration and account storage,

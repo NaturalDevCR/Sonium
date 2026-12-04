@@ -247,8 +247,6 @@ def verify_peer(proc, port, name, *, group_servo):
         marker = None
         seen = set()
         expected = {CODEC_HEADER, SETTINGS, TIME, WIRE_CHUNK}
-        if group_servo:
-            expected.add(GROUP_SYNC)
         while not expected.issubset(seen):
             fields, body = receive(sock, deadline)
             kind, _, reference, _, _, received_sec, received_usecs, _ = fields
@@ -272,8 +270,7 @@ def verify_peer(proc, port, name, *, group_servo):
                 assert sec > 0 and 0 <= usec < 1_000_000
                 assert length == len(PCM) and body[12:] == PCM, "PCM changed in the TCP path"
             elif kind == GROUP_SYNC:
-                assert group_servo, "Externally configured fallback emitted legacy GroupSync"
-                assert len(body) in (20, 24), "Invalid legacy GroupSync size"
+                raise AssertionError("Server emitted legacy GroupSync")
             seen.add(kind)
 
         if not group_servo:

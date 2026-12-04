@@ -230,7 +230,7 @@ sonium-server \
 ```toml
 server_host = "192.168.1.100"  # Server IP or hostname
 server_port = 1710
-latency_ms  = 0                # Extra latency offset (positive for Bluetooth)
+latency_ms  = 0                # Positive schedules earlier to compensate for device delay
 
 # Timezone for client-side log timestamps
 timezone = "America/Costa_Rica"
@@ -437,8 +437,9 @@ for the `ptp4l` and `phc2sys` commands and validation procedure.
 
 To return an affected host to native sync, remove the `[sync]` and `[sync.ptp]`
 tables and restart the process. Clock mode is configured independently of
-transport and buffering. Named operating profiles are planned for Phase 8.
-Choose the settings individually today. [Operating profile roadmap](../architecture/clock-synchronization-plan.md#phase-8-preset-targets)
+transport and buffering. When using a preset, select Multiroom or explicitly
+override the preset’s clock settings to return to native synchronization.
+[Operating profiles](#operating-profiles)
 
 ## Client playback options
 
@@ -462,10 +463,32 @@ In native mode, `--on-server` bypasses offset estimation when both processes
 share the same clock. A system-mode server may project a different timeline,
 so an updated client uses the native exchange when it sees the system marker.
 
+### Announcements
+
+Announcements, TTS and URLs played through `POST /api/media/play` (or Home
+Assistant) use these defaults, each overridable per request:
+
+```toml
+[announcements]
+mode       = "duck"   # "duck": music keeps playing, lowered underneath
+                      # "replace": music is silenced during the announcement
+duck_db    = -18.0    # music attenuation while ducked (-60..0)
+attack_ms  = 150      # fade-down before the announcement starts
+release_ms = 600      # fade-up after it ends
+```
+
+Duck mode mixes on the server, per music stream, with the same codec and
+timeline, so clients never re-open their audio device. Speakers whose music is
+idle fall back to replace mode automatically. The server needs `ffmpeg`.
+
 ### Bluetooth Latency Compensation
 
 Bluetooth speakers typically add 100–250 ms of latency. Use `latency_ms` to
-compensate so all speakers stay in sync:
+compensate so all speakers stay in sync. As in Snapcast, the value is
+subtracted from the buffer: a positive `latency_ms` makes that speaker play
+*earlier* (playout delay = `buffer_ms − latency_ms`, never below 0), so keep it
+below `buffer_ms`. Negative values delay a speaker. Releases before 0.1.93
+added the value instead, which pushed compensated speakers further behind.
 
 ```toml
 latency_ms = 150  # Adjust to match your Bluetooth device

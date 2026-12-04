@@ -151,7 +151,81 @@ pub async fn run(
     }
 }
 
-fn stream_chunk_ms(stream: &StreamSource) -> u32 {
+/// Assigns continuous, real-time paced timestamps to outgoing chunks.
+///
+/// Mirrors Snapcast's stream readers: each chunk's timestamp is the previous
+/// one plus the chunk duration, and a chunk is never published before its
+/// timestamp. This throttles sources that deliver faster than real time
+/// (plain files, `cat file > fifo`, MPD/Mopidy FIFO outputs, ffmpeg decoding
+/// a URL, Icecast burst-on-connect) through normal pipe back-pressure, and
+/// removes read-scheduling jitter from the timestamps clients schedule on.
+///
+/// When the source falls behind (stall, idle gap) or the wall clock jumps by
+/// more than `tolerance_us`, the timeline re-anchors to "now".
+pub(crate) struct Pacer {
+    chunk_us: i64,
+    tolerance_us: i64,
+    next_ts_us: Option<i64>,
+    epoch: Option<Arc<sonium_control::presentation_clock::PresentationEpoch>>,
+}
+
+impl Pacer {
+    pub(crate) fn new(chunk_ms: u32, buffer_ms: u32) -> Self {
+        let chunk_us = i64::from(chunk_ms.max(1)) * 1000;
+        // Late data is still playable while it arrives within the client
+        // buffer, so tolerate up to half of it before re-anchoring.
+        let tolerance_us = (i64::from(buffer_ms) * 1000 / 2).clamp(2 * chunk_us, 1_000_000);
+        Self {
+            chunk_us,
+            tolerance_us,
+            next_ts_us: None,
+            epoch: None,
+        }
+    }
+
+    pub(crate) fn with_epoch(
+        mut self,
+        epoch: Arc<sonium_control::presentation_clock::PresentationEpoch>,
+    ) -> Self {
+        self.epoch = Some(epoch);
+        self
+    }
+
+    /// Timestamp (µs, server wall clock) for the next chunk given `now_us`.
+    pub(crate) fn slot(&self, now_us: i64) -> i64 {
+        match self.next_ts_us {
+            Some(ts) if now_us - ts <= self.tolerance_us && ts - now_us <= self.tolerance_us => ts,
+            _ => now_us,
+        }
+    }
+
+    /// Mark the slot starting at `ts_us` as used.
+    pub(crate) fn advance(&mut self, ts_us: i64) {
+        self.next_ts_us = Some(ts_us + self.chunk_us);
+    }
+
+    /// Next slot timestamp and how long until it is due.
+    pub(crate) fn time_until_slot(&self) -> (i64, Duration) {
+        let now = self
+            .epoch
+            .as_ref()
+            .map_or_else(sonium_sync::time_provider::now_us, |epoch| epoch.now_us());
+        let ts = self.slot(now);
+        (ts, Duration::from_micros((ts - now).max(0) as u64))
+    }
+
+    /// Wait until the next slot is due and claim it. Returns its timestamp.
+    pub(crate) async fn wait_for_slot(&mut self) -> i64 {
+        let (ts, wait) = self.time_until_slot();
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        self.advance(ts);
+        ts
+    }
+}
+
+pub(crate) fn stream_chunk_ms(stream: &StreamSource) -> u32 {
     let ms = stream.chunk_ms.unwrap_or(20).clamp(10, 60);
     match stream.codec.as_str() {
         "opus" => match ms {
@@ -1104,14 +1178,14 @@ impl ReaderEnd {
     }
 }
 
-enum FrameRead {
+pub(crate) enum FrameRead {
     Frame,
     Idle,
     Eof,
     Error(io::Error),
 }
 
-async fn read_pcm_frame<R: AsyncReadExt + Unpin>(
+pub(crate) async fn read_pcm_frame<R: AsyncReadExt + Unpin>(
     src: &mut R,
     pcm_buf: &mut [u8],
     filled: &mut usize,
@@ -1342,6 +1416,51 @@ mod tests {
             .status()
             .expect("mkfifo must be available on Unix test hosts");
         assert!(status.success());
+    }
+
+    #[test]
+    fn pacer_produces_continuous_timeline() {
+        let mut pacer = Pacer::new(20, 200);
+        let t0 = 1_000_000_000;
+        assert_eq!(pacer.slot(t0), t0);
+        pacer.advance(t0);
+        // Source delivered early: keep the timeline (caller waits).
+        assert_eq!(pacer.slot(t0 + 5_000), t0 + 20_000);
+        pacer.advance(t0 + 20_000);
+        // Slightly late data stays on the timeline (within tolerance).
+        assert_eq!(pacer.slot(t0 + 90_000), t0 + 40_000);
+    }
+
+    #[test]
+    fn pacer_reanchors_after_stall_or_clock_jump() {
+        let mut pacer = Pacer::new(20, 200);
+        let t0 = 1_000_000_000;
+        pacer.advance(t0);
+        // 100 ms tolerance (half of 200 ms buffer) exceeded -> re-anchor.
+        assert_eq!(pacer.slot(t0 + 500_000), t0 + 500_000);
+        // Wall clock stepped backwards -> re-anchor instead of sleeping.
+        assert_eq!(pacer.slot(t0 - 10_000_000), t0 - 10_000_000);
+    }
+
+    #[test]
+    fn pacer_tolerance_is_bounded() {
+        assert_eq!(Pacer::new(20, 10).tolerance_us, 40_000);
+        assert_eq!(Pacer::new(20, 60_000).tolerance_us, 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn pacer_throttles_fast_source_to_real_time() {
+        let mut pacer = Pacer::new(10, 200);
+        let started = std::time::Instant::now();
+        let mut stamps = Vec::new();
+        for _ in 0..10 {
+            stamps.push(pacer.wait_for_slot().await);
+        }
+        // 10 chunks of 10 ms: the last one is due ~90 ms after the first.
+        assert!(started.elapsed() >= Duration::from_millis(85));
+        for pair in stamps.windows(2) {
+            assert_eq!(pair[1] - pair[0], 10_000);
+        }
     }
 
     #[tokio::test]
