@@ -12,6 +12,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .api import CannotConnect, InvalidAuth, SoniumApiClient
 from .const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 from .models import (
+    ClockStatus,
     HealthReport,
     SoniumClient,
     SoniumData,
@@ -55,28 +56,28 @@ class SoniumCoordinator(DataUpdateCoordinator[SoniumData]):
 
     async def _async_update_data(self) -> SoniumData:
         try:
-            clients_raw, groups_raw, streams_raw = await asyncio.gather(
-                self.api.get_clients(),
-                self.api.get_groups(),
-                self.api.get_streams(),
-            )
+            return await self._async_fetch_snapshot()
         except InvalidAuth:
             try:
                 await self.api.authenticate(self._username, self._password)
-                clients_raw, groups_raw, streams_raw = await asyncio.gather(
-                    self.api.get_clients(),
-                    self.api.get_groups(),
-                    self.api.get_streams(),
-                )
+                return await self._async_fetch_snapshot()
             except (InvalidAuth, CannotConnect) as err:
                 raise UpdateFailed(str(err)) from err
         except CannotConnect as err:
             raise UpdateFailed(str(err)) from err
 
+    async def _async_fetch_snapshot(self) -> SoniumData:
+        clients_raw, groups_raw, streams_raw, status_raw = await asyncio.gather(
+            self.api.get_clients(),
+            self.api.get_groups(),
+            self.api.get_streams(),
+            self.api.get_status(),
+        )
         return SoniumData(
             clients={c["id"]: SoniumClient.from_dict(c) for c in clients_raw},
             groups={g["id"]: SoniumGroup.from_dict(g) for g in groups_raw},
             streams={s["id"]: SoniumStream.from_dict(s) for s in streams_raw},
+            clock=ClockStatus.from_status(status_raw),
         )
 
     async def async_start_websocket(self) -> None:
@@ -200,7 +201,16 @@ class SoniumCoordinator(DataUpdateCoordinator[SoniumData]):
             _LOGGER.debug("Unhandled event type: %s", ev_type)
             changed = False
 
-        if changed:
+        if not changed:
+            return
+        if self.last_update_success:
+            # Push events mutate the snapshot in place. Keep the status poll on
+            # schedule even while clients send continuous health reports.
+            self.async_update_listeners()
+        else:
+            # A push event restores client and stream availability, but only
+            # the next REST snapshot can restore the server clock state.
+            data.clock = None
             self.async_set_updated_data(data)
 
     async def async_shutdown(self) -> None:

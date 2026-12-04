@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod error;
+pub mod operating_profile;
 pub mod sample_format;
 
 pub use error::SoniumError;

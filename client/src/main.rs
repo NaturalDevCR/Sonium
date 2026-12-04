@@ -6,7 +6,7 @@ use anyhow::Context;
 use clap::Parser;
 use tracing::info;
 
-use sonium_common::config::ClientConfig;
+use sonium_common::config::{ClientConfig, SyncMode};
 use sonium_control::discovery::{self, DiscoveredServer};
 
 #[derive(Parser)]
@@ -147,7 +147,8 @@ async fn main() -> anyhow::Result<()> {
         "Sonium client starting"
     );
 
-    let on_server = cli.on_server || is_localhost(&server_host);
+    let on_server =
+        cfg.sync.mode == SyncMode::Native && (cli.on_server || is_localhost(&server_host));
     if on_server {
         info!(%server_addr, "Client and server on same machine — skipping network time sync");
     }

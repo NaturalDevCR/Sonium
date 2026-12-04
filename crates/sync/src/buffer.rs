@@ -86,24 +86,32 @@ impl PcmChunk {
 
     /// Duration of the remaining audio in microseconds.
     pub fn remaining_us(&self) -> i64 {
-        let frames = self.remaining_samples() / self.fmt.channels as usize;
-        (frames as f64 / self.fmt.rate as f64 * 1_000_000.0) as i64
+        self.duration_us(self.remaining_samples())
     }
 
     /// Absolute playout time of the sample at the current `read_pos`.
     pub fn current_playout_us(&self) -> i64 {
-        let frames = self.read_pos / self.fmt.channels as usize;
-        let us = (frames as f64 / self.fmt.rate as f64 * 1_000_000.0) as i64;
-        self.playout_us + us
+        self.playout_us
+            .saturating_add(self.duration_us(self.read_pos))
+    }
+
+    /// End of this chunk's scheduled playout window.
+    pub fn playout_end_us(&self) -> i64 {
+        self.playout_us
+            .saturating_add(self.duration_us(self.samples.len()))
+    }
+
+    fn duration_us(&self, interleaved_samples: usize) -> i64 {
+        let frames = interleaved_samples / self.fmt.channels as usize;
+        (frames as f64 / self.fmt.rate as f64 * 1_000_000.0) as i64
     }
 }
 
 /// Jitter buffer: holds decoded PCM chunks sorted by playout timestamp and
 /// releases them at the right time.
 ///
-/// **Drop policy:** chunks whose playout window has already passed (older than
-/// 100 ms behind `now`) are silently dropped on the next call to
-/// [`pop_ready`][Self::pop_ready].
+/// The exact callback path discards chunks once their playout window
+/// ends. The legacy lookahead path retains its longer convergence grace.
 pub struct SyncBuffer {
     chunks: VecDeque<PcmChunk>,
     buffered_samples: usize,
@@ -120,6 +128,8 @@ pub struct SyncBuffer {
     drift_drop_count: u64,
     drift_dup_count: u64,
     playout_error: PlayoutErrorTracker,
+    playout_sampled: bool,
+    playout_deadline_misses: u32,
 }
 
 impl SyncBuffer {
@@ -142,6 +152,8 @@ impl SyncBuffer {
             drift_drop_count: 0,
             drift_dup_count: 0,
             playout_error: PlayoutErrorTracker::default(),
+            playout_sampled: false,
+            playout_deadline_misses: 0,
         }
     }
 
@@ -183,18 +195,32 @@ impl SyncBuffer {
     /// frame will hit the DAC. Unlike [`pop_ready`][Self::pop_ready], this does
     /// not apply the jitter-buffer `lead_us` lookahead.
     pub fn pop_due_exact(&mut self, now_server_us: i64) -> Option<PcmChunk> {
-        self.drop_stale(now_server_us);
-        let front = self.chunks.front()?;
-        if front.playout_us <= now_server_us {
-            let chunk = self.chunks.pop_front().unwrap();
-            self.playout_error.record(now_server_us - chunk.playout_us);
-            self.buffered_samples = self
-                .buffered_samples
-                .saturating_sub(chunk.remaining_samples());
-            Some(chunk)
-        } else {
-            None
+        // A whole expired chunk would play one packet behind the live
+        // timeline. Discard it before looking for audio due at the DAC.
+        while let Some(front) = self.chunks.front() {
+            if front.playout_us > now_server_us {
+                return None;
+            }
+            let chunk = self.pop_front().expect("checked the queue head");
+            if chunk.playout_end_us() <= now_server_us {
+                self.playout_deadline_misses = self.playout_deadline_misses.saturating_add(1);
+                self.stale_drop_count = self.stale_drop_count.saturating_add(1);
+                continue;
+            }
+            self.playout_sampled = true;
+            self.playout_error
+                .record(now_server_us.saturating_sub(chunk.playout_us));
+            return Some(chunk);
         }
+        None
+    }
+
+    fn pop_front(&mut self) -> Option<PcmChunk> {
+        let chunk = self.chunks.pop_front()?;
+        self.buffered_samples = self
+            .buffered_samples
+            .saturating_sub(chunk.remaining_samples());
+        Some(chunk)
     }
 
     /// Playout timestamp for the next queued chunk.
@@ -212,10 +238,7 @@ impl SyncBuffer {
             let end_us = front.playout_us + front.remaining_us();
             if end_us < now_server_us - stale_threshold_us {
                 let age_ms = (now_server_us - end_us) / 1000;
-                let dropped = self.chunks.pop_front().unwrap();
-                self.buffered_samples = self
-                    .buffered_samples
-                    .saturating_sub(dropped.remaining_samples());
+                self.pop_front();
                 self.stale_drop_count += 1;
                 warn!(
                     stale_drops = self.stale_drop_count,
@@ -232,12 +255,9 @@ impl SyncBuffer {
     fn drop_excess_buffered_audio(&mut self) {
         let max_buffer_us = self.target_buffer_us.saturating_mul(3).max(200_000);
         while self.buffer_depth_us() > max_buffer_us {
-            let Some(dropped) = self.chunks.pop_front() else {
+            if self.pop_front().is_none() {
                 break;
-            };
-            self.buffered_samples = self
-                .buffered_samples
-                .saturating_sub(dropped.remaining_samples());
+            }
             self.stale_drop_count += 1;
             warn!(
                 buffer_depth_ms = self.buffer_depth_us() / 1000,
@@ -270,6 +290,16 @@ impl SyncBuffer {
         self.stale_drop_count = 0;
         self.underrun_count = 0;
         self.playout_error.clear();
+        self.playout_sampled = false;
+        self.playout_deadline_misses = 0;
+    }
+
+    /// Take interval telemetry from exact callback dequeue observations.
+    pub fn take_playout_observations(&mut self) -> (bool, u32) {
+        (
+            std::mem::take(&mut self.playout_sampled),
+            std::mem::take(&mut self.playout_deadline_misses),
+        )
     }
 
     /// (p50, p95, p99) of |playout error| in microseconds over the rolling window.
@@ -363,15 +393,49 @@ impl SyncBuffer {
         };
 
         if front.playout_us <= now_server_us + self.lead_us {
-            let chunk = self.chunks.pop_front().unwrap();
-            self.buffered_samples = self
-                .buffered_samples
-                .saturating_sub(chunk.remaining_samples());
-            Some(chunk)
+            self.pop_front()
         } else {
             // Front chunk is scheduled for the future — this is NOT an
             // underrun.  The buffer is holding audio that isn't due yet.
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod playout_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn callback_deadline_misses_count_elapsed_chunks_and_reset_by_interval() {
+        let fmt = SampleFormat::new(48_000, 16, 2);
+        let mut buffer = SyncBuffer::new(fmt);
+        for playout_us in [10_000, 20_000, 30_000] {
+            buffer.push(PcmChunk::new(playout_us, vec![0; 960], fmt), 0);
+        }
+        assert!(buffer.pop_due_exact(9_999).is_none());
+        assert_eq!(buffer.take_playout_observations(), (false, 0));
+        assert!(buffer.pop_due_exact(9_000_000).is_none());
+        assert_eq!(buffer.take_playout_observations(), (false, 3));
+        buffer.push(PcmChunk::new(10_000, vec![0; 960], fmt), 0);
+        buffer.push(PcmChunk::new(20_000, vec![0; 960], fmt), 0);
+        let due = buffer.pop_due_exact(20_000).unwrap();
+        assert_eq!(due.playout_us, 20_000);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.buffer_depth_us(), 0);
+        assert_eq!(buffer.take_playout_observations(), (true, 1));
+        assert_eq!(buffer.take_playout_observations(), (false, 0));
+    }
+
+    #[test]
+    fn overflow_and_legacy_dequeue_do_not_count_as_callback_deadline_misses() {
+        let fmt = SampleFormat::new(48_000, 16, 2);
+        let mut buffer = SyncBuffer::new(fmt);
+        buffer.set_target_buffer_ms(10);
+        buffer.push(PcmChunk::new(0, vec![0; 24_000], fmt), 0);
+        assert_eq!(buffer.take_stale_drops(), 1);
+        buffer.push(PcmChunk::new(0, vec![0; 960], fmt), 0);
+        assert!(buffer.pop_ready(20_000).is_some());
+        assert_eq!(buffer.take_playout_observations(), (false, 0));
     }
 }

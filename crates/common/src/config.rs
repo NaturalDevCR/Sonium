@@ -2,6 +2,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sonium_transport::{TransportConfig, TransportMode};
 
+use crate::operating_profile::{self, ProfileDefinitions, ProfileSelection};
 use crate::SampleFormat;
 
 /// Error returned when a protocol value is rejected before it can affect
@@ -34,6 +35,199 @@ pub fn validate_client_id(id: &str) -> Result<(), ProtocolError> {
         ));
     }
     Ok(())
+}
+
+/// Reference clock source for this process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    #[default]
+    Native,
+    System,
+    PtpSoftware,
+    PtpHardware,
+}
+
+impl SyncMode {
+    pub fn is_ptp(self) -> bool {
+        matches!(self, Self::PtpSoftware | Self::PtpHardware)
+    }
+}
+
+/// IEEE 1588 default profiles supported by the LinuxPTP follower.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PtpProfile {
+    #[default]
+    Default,
+    DefaultP2p,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PtpTransport {
+    #[default]
+    Udp4,
+    Udp6,
+    L2,
+}
+
+/// The externally managed LinuxPTP instance used in a PTP mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PtpConfig {
+    pub interface: String,
+    pub domain: u8,
+    pub profile: PtpProfile,
+    pub transport: PtpTransport,
+    pub uds_path: String,
+    pub max_holdover_ms: u32,
+    /// Hardware PHC selection, either "auto" or a canonical /dev/ptpN path.
+    pub clock_device: String,
+    /// Enable only when the operator has verified that the GM's arbitrary
+    /// timescale is UTC, for example on a software-only grandmaster.
+    pub arbitrary_timescale_is_utc: bool,
+}
+
+impl Default for PtpConfig {
+    fn default() -> Self {
+        Self {
+            interface: String::new(),
+            domain: 0,
+            profile: PtpProfile::Default,
+            transport: PtpTransport::Udp4,
+            uds_path: "/var/run/ptp/ptp4l".into(),
+            max_holdover_ms: 3_000,
+            clock_device: "auto".into(),
+            arbitrary_timescale_is_utc: false,
+        }
+    }
+}
+
+impl PtpConfig {
+    pub fn clock_device_index(&self) -> anyhow::Result<Option<u32>> {
+        if self.clock_device == "auto" {
+            return Ok(None);
+        }
+        let error = || anyhow::anyhow!("sync.ptp.clock_device must be auto or /dev/ptpN");
+        let index = self
+            .clock_device
+            .strip_prefix("/dev/ptp")
+            .ok_or_else(error)?;
+        anyhow::ensure!(
+            index.bytes().all(|byte| byte.is_ascii_digit())
+                && (index.len() == 1 || !index.starts_with('0')),
+            error()
+        );
+        let index = index.parse::<i32>().map_err(|_| error())?;
+        Ok(Some(index as u32))
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        let name = &self.interface;
+        anyhow::ensure!(
+            (1..=15).contains(&name.len())
+                && name != "."
+                && name != ".."
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
+            "sync.ptp.interface must be a valid Linux interface name (1–15 characters)"
+        );
+        anyhow::ensure!(
+            self.uds_path.starts_with('/')
+                && self.uds_path.len() <= 107
+                && self
+                    .uds_path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+                && self.uds_path[1..]
+                    .split('/')
+                    .all(|component| !matches!(component, "" | "." | "..")),
+            "sync.ptp.uds_path must be an absolute Unix socket path (at most 107 bytes)"
+        );
+        anyhow::ensure!(
+            self.max_holdover_ms <= 30_000,
+            "sync.ptp.max_holdover_ms must be between 0 and 30000"
+        );
+        Ok(())
+    }
+}
+
+/// Options for the process's presentation clock (`[sync]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyncConfig {
+    pub mode: SyncMode,
+    /// Alternative modes in order of preference. An empty list authorizes no downgrade.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<SyncMode>,
+    pub strict: bool,
+    pub auto_recover: bool,
+    pub recovery_stable_ms: u32,
+    /// Largest accepted external clock uncertainty, in milliseconds.
+    pub max_uncertainty_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ptp: Option<PtpConfig>,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            mode: SyncMode::Native,
+            fallback: Vec::new(),
+            strict: false,
+            auto_recover: true,
+            recovery_stable_ms: 10_000,
+            max_uncertainty_ms: 50,
+            ptp: None,
+        }
+    }
+}
+
+impl SyncConfig {
+    pub fn modes(&self) -> impl Iterator<Item = SyncMode> + '_ {
+        std::iter::once(self.mode).chain(self.fallback.iter().copied())
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=1_000).contains(&self.max_uncertainty_ms) {
+            anyhow::bail!("sync.max_uncertainty_ms must be between 1 and 1000");
+        }
+        anyhow::ensure!(
+            self.fallback.is_empty() || (!self.strict && self.mode != SyncMode::Native),
+            "sync.fallback requires an external mode with strict = false"
+        );
+        anyhow::ensure!(
+            (1_000..=60_000).contains(&self.recovery_stable_ms),
+            "sync.recovery_stable_ms must be between 1000 and 60000"
+        );
+        for (index, mode) in self.fallback.iter().enumerate() {
+            anyhow::ensure!(
+                *mode != self.mode && !self.fallback[..index].contains(mode),
+                "sync.fallback cannot repeat a clock mode"
+            );
+        }
+        let any_ptp = self.modes().any(SyncMode::is_ptp);
+        let any_hardware = self.modes().any(|mode| mode == SyncMode::PtpHardware);
+        anyhow::ensure!(
+            any_ptp == self.ptp.is_some(),
+            "[sync.ptp] is required exactly when a PTP mode is configured"
+        );
+        if let Some(ptp) = &self.ptp {
+            ptp.validate()?;
+            let selected = ptp.clock_device_index()?;
+            anyhow::ensure!(
+                any_hardware || selected.is_none(),
+                "sync.ptp.clock_device requires ptp_hardware"
+            );
+            anyhow::ensure!(
+                !any_hardware || !ptp.arbitrary_timescale_is_utc,
+                "ptp_hardware requires a valid PTP-to-UTC offset"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Top-level config loaded from `sonium.toml` (or defaults — no file required).
@@ -70,7 +264,12 @@ pub fn validate_client_id(id: &str) -> Result<(), ProtocolError> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileSelection>,
+    #[serde(skip_serializing_if = "ProfileDefinitions::is_empty")]
+    pub profiles: ProfileDefinitions,
     pub server: ServerNet,
+    pub sync: SyncConfig,
     /// One entry per audio stream source.  The first entry is the "default" stream.
     pub streams: Vec<StreamSource>,
     pub log: LogConfig,
@@ -146,7 +345,7 @@ pub struct AutoBufferConfig {
     pub max_ms: u32,
     /// Buffer increase step on health degradation (ms).
     pub step_up_ms: u32,
-    /// Buffer decrease step during stable playback (ms).
+    /// Buffer decrease step during stable playback (ms). Zero preserves the current delay.
     pub step_down_ms: u32,
     /// Minimum interval between adjustments (ms).
     pub cooldown_ms: u64,
@@ -168,6 +367,9 @@ pub struct AutoBufferConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StreamSource {
+    /// Media-only preset. Clock and transport belong to the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// Unique stream identifier.  Must match a group's `stream_id`.
     pub id: String,
     /// Optional friendly name shown in the web UI.
@@ -205,7 +407,10 @@ pub struct LogConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            profile: None,
+            profiles: ProfileDefinitions::new(),
             server: ServerNet::default(),
+            sync: SyncConfig::default(),
             streams: vec![StreamSource::default()],
             log: LogConfig::default(),
             timezone: None,
@@ -257,6 +462,7 @@ impl Default for AutoBufferConfig {
 impl Default for StreamSource {
     fn default() -> Self {
         Self {
+            profile: None,
             id: "default".into(),
             display_name: None,
             source: "-".into(),
@@ -296,16 +502,40 @@ impl ServerConfig {
     }
 
     fn from_toml(content: &str, path: &std::path::Path) -> anyhow::Result<Self> {
-        let config: Self = toml::from_str(content)
-            .with_context(|| format!("invalid TOML in server configuration {}", path.display()))?;
-        config
-            .validate()
-            .with_context(|| format!("invalid server configuration {}", path.display()))?;
+        Self::parse(content)
+            .with_context(|| format!("invalid server configuration {}", path.display()))
+    }
+
+    pub fn parse(content: &str) -> anyhow::Result<Self> {
+        let config: Self = operating_profile::resolve(content, true)?.try_into()?;
+        config.validate()?;
         Ok(config)
+    }
+
+    pub fn requires_strict_profile_transport(&self) -> bool {
+        operating_profile::is_real_time(self.profile.as_ref(), &self.profiles)
     }
 
     /// Check values that TOML's type system cannot express safely.
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.sync.validate()?;
+        validate_profile_clock(self.profile.as_ref(), &self.profiles, &self.sync)?;
+        if self.requires_strict_profile_transport() {
+            anyhow::ensure!(
+                self.server.transport.mode == TransportMode::RtpUdp,
+                "the real_time profile requires RTP/UDP transport"
+            );
+        }
+        if let Some(profile) = &self.profile {
+            anyhow::ensure!(
+                self.server.transport.mode != TransportMode::Rist || profile.allow_experimental,
+                "RIST requires profile.allow_experimental = true"
+            );
+            anyhow::ensure!(
+                self.server.transport.mode != TransportMode::QuicDgram,
+                "QUIC media transport is unsupported"
+            );
+        }
         self.server
             .bind
             .parse::<std::net::IpAddr>()
@@ -390,6 +620,20 @@ impl ServerConfig {
     }
 }
 
+fn validate_profile_clock(
+    profile: Option<&ProfileSelection>,
+    profiles: &ProfileDefinitions,
+    sync: &SyncConfig,
+) -> anyhow::Result<()> {
+    if operating_profile::is_real_time(profile, profiles) {
+        anyhow::ensure!(
+            sync.mode == SyncMode::PtpHardware && sync.strict && sync.fallback.is_empty(),
+            "the real_time profile requires strict hardware PTP with no clock fallback"
+        );
+    }
+    Ok(())
+}
+
 fn validate_buffer_and_chunk(
     scope: &str,
     buffer_ms: u32,
@@ -415,8 +659,8 @@ fn validate_auto_buffer(config: &AutoBufferConfig, largest_chunk_ms: u32) -> any
     if config.min_ms > config.max_ms {
         anyhow::bail!("server.auto_buffer.min_ms must not exceed max_ms");
     }
-    if config.step_up_ms == 0 || config.step_down_ms == 0 {
-        anyhow::bail!("server.auto_buffer step sizes must be greater than zero");
+    if config.step_up_ms == 0 {
+        anyhow::bail!("server.auto_buffer.step_up_ms must be greater than zero");
     }
     if config.cooldown_ms == 0 {
         anyhow::bail!("server.auto_buffer.cooldown_ms must be greater than zero");
@@ -554,6 +798,11 @@ fn validate_log_config(log: &LogConfig) -> anyhow::Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileSelection>,
+    #[serde(skip_serializing_if = "ProfileDefinitions::is_empty")]
+    pub profiles: ProfileDefinitions,
+    pub sync: SyncConfig,
     pub server_host: String,
     pub server_port: u16,
     /// Extra latency offset in ms (useful for Bluetooth sinks).
@@ -569,6 +818,12 @@ pub struct ClientConfig {
     pub log: LogConfig,
     /// Enable the new callback-driven playout path with precise drift correction.
     pub experimental_callback: bool,
+    /// Opt in to raising the audio worker priority. An absent setting
+    /// preserves the behavior of client configs without an operating profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime_priority: Option<bool>,
+    /// Maximum adaptive f32 resampling rate change in parts per million.
+    pub max_resample_correction_ppm: u32,
     /// IANA timezone identifier for log timestamps and UI display.
     /// e.g. "America/Costa_Rica", "Europe/Berlin", "UTC".
     /// Defaults to system local time if not set.
@@ -578,6 +833,9 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
+            profile: None,
+            profiles: ProfileDefinitions::new(),
+            sync: SyncConfig::default(),
             server_host: "127.0.0.1".into(),
             server_port: 1710,
             latency_ms: 0,
@@ -586,6 +844,8 @@ impl Default for ClientConfig {
             instance: 1,
             log: LogConfig::default(),
             experimental_callback: true,
+            realtime_priority: None,
+            max_resample_correction_ppm: 500,
             timezone: None,
         }
     }
@@ -609,15 +869,30 @@ impl ClientConfig {
     }
 
     fn from_toml(content: &str, path: &std::path::Path) -> anyhow::Result<Self> {
-        let config: Self = toml::from_str(content)
-            .with_context(|| format!("invalid TOML in client configuration {}", path.display()))?;
-        config
-            .validate()
-            .with_context(|| format!("invalid client configuration {}", path.display()))?;
+        Self::parse(content)
+            .with_context(|| format!("invalid client configuration {}", path.display()))
+    }
+
+    pub fn parse(content: &str) -> anyhow::Result<Self> {
+        let config: Self = operating_profile::resolve(content, false)?.try_into()?;
+        config.validate()?;
         Ok(config)
     }
 
+    pub fn requires_strict_profile_transport(&self) -> bool {
+        operating_profile::is_real_time(self.profile.as_ref(), &self.profiles)
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.sync.validate()?;
+        validate_profile_clock(self.profile.as_ref(), &self.profiles, &self.sync)?;
+        if self.sync.mode != SyncMode::Native && !self.experimental_callback {
+            anyhow::bail!("external clock synchronization requires experimental_callback = true");
+        }
+        anyhow::ensure!(
+            self.max_resample_correction_ppm <= 5_000,
+            "max_resample_correction_ppm must be between 0 and 5000"
+        );
         if self.server_host.trim().is_empty() {
             anyhow::bail!("server_host must not be empty");
         }
@@ -637,6 +912,118 @@ mod tests {
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn operating_profiles_resolve_before_explicit_configuration() {
+        let path = std::path::Path::new("server.toml");
+        let server = ServerConfig::from_toml(
+            "[profile]\nname = 'multiroom'\n[server]\nstream_port = 7010\n[server.audio]\nbuffer_ms = 450",
+            path,
+        )
+        .unwrap();
+        assert_eq!(server.server.stream_port, 7010);
+        assert_eq!(server.server.audio.buffer_ms, 450);
+        assert_eq!(server.server.audio.chunk_ms, 20);
+        assert_eq!(server.sync.mode, SyncMode::Native);
+
+        let client = ClientConfig::from_toml(
+            "[profile]\nname = 'balanced'\n[sync]\nfallback = []",
+            std::path::Path::new("client.toml"),
+        )
+        .unwrap();
+        assert_eq!(client.sync.mode, SyncMode::System);
+        assert!(client.sync.fallback.is_empty());
+    }
+
+    #[test]
+    fn system_clock_configuration_is_explicit_and_validated() {
+        let legacy: ServerConfig = toml::from_str("").unwrap();
+        assert_eq!(legacy.sync.mode, SyncMode::Native);
+        let server = ServerConfig::from_toml(
+            "[sync]\nmode = 'system'\nmax_uncertainty_ms = 30",
+            std::path::Path::new("server.toml"),
+        )
+        .unwrap();
+        assert_eq!(server.sync.mode, SyncMode::System);
+        assert_eq!(server.sync.max_uncertainty_ms, 30);
+
+        let client: ClientConfig =
+            toml::from_str("[sync]\nmode = 'system'\nmax_uncertainty_ms = 0").unwrap();
+        assert!(client.validate().is_err());
+        let client: ClientConfig =
+            toml::from_str("experimental_callback = false\n[sync]\nmode = 'system'").unwrap();
+        assert!(client.validate().is_err());
+        assert!(toml::from_str::<ClientConfig>("[sync]\nmode = 'ptp_unknown'").is_err());
+        assert!(toml::from_str::<ServerConfig>("[sync]\nunknown_option = true").is_err());
+    }
+
+    #[test]
+    fn software_ptp_configuration_requires_a_safe_interface_and_socket() {
+        let valid = "[sync]\nmode = 'ptp_software'\n[sync.ptp]\ninterface = 'enp1s0.7'\ndomain = 7";
+        let server: ServerConfig = toml::from_str(valid).unwrap();
+        assert_eq!(server.sync.mode, SyncMode::PtpSoftware);
+        assert!(server.validate().is_ok());
+        assert!(toml::from_str::<ClientConfig>(valid)
+            .unwrap()
+            .validate()
+            .is_ok());
+
+        for invalid in [
+            "[sync]\nmode = 'ptp_software'".into(),
+            valid.replace("ptp_software", "native"),
+            valid.replace("enp1s0.7", "../eth0"),
+            format!("{valid}\nuds_path = '/run/../ptp4lro'"),
+            format!("{valid}\nmax_holdover_ms = 30001"),
+        ] {
+            assert!(toml::from_str::<ClientConfig>(&invalid)
+                .unwrap()
+                .validate()
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn hardware_ptp_requires_a_canonical_phc_and_ptp_timescale() {
+        let valid = "[sync]\nmode = 'ptp_hardware'\n[sync.ptp]\ninterface = 'eth0'";
+        for (choice, index) in [("auto", None), ("/dev/ptp2", Some(2))] {
+            let config: ClientConfig =
+                toml::from_str(&format!("{valid}\nclock_device = '{choice}'")).unwrap();
+            assert!(config.validate().is_ok());
+            assert_eq!(
+                config.sync.ptp.unwrap().clock_device_index().unwrap(),
+                index
+            );
+        }
+        for choice in ["ptp2", "/dev/ptp02", "/dev/ptp-1", "/dev/ptp2/../zero"] {
+            let config: ClientConfig =
+                toml::from_str(&format!("{valid}\nclock_device = '{choice}'")).unwrap();
+            assert!(config.validate().is_err());
+        }
+        let invalid: ClientConfig =
+            toml::from_str(&format!("{valid}\narbitrary_timescale_is_utc = true")).unwrap();
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn recovery_policy_requires_explicit_distinct_authorized_modes() {
+        let mut sync = SyncConfig {
+            mode: SyncMode::System,
+            fallback: vec![SyncMode::Native],
+            ..Default::default()
+        };
+        assert_eq!(
+            sync.modes().collect::<Vec<_>>(),
+            vec![SyncMode::System, SyncMode::Native]
+        );
+        assert!(sync.validate().is_ok());
+        sync.strict = true;
+        assert!(sync.validate().is_err());
+        sync.strict = false;
+        sync.fallback.push(SyncMode::Native);
+        assert!(sync.validate().is_err());
+        sync.fallback = vec![SyncMode::PtpSoftware];
+        assert!(sync.validate().is_err());
+    }
 
     static NEXT_TEST_FILE: AtomicUsize = AtomicUsize::new(0);
 

@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import { api, subscribeEvents, type Client, type Group, type Stream, type Event } from '@/lib/api';
+import { api, subscribeEvents, type Client, type ClockStatus, type Group, type Stream, type Event, type ServerStatus } from '@/lib/api';
 
 export const useServerStore = defineStore('server', () => {
   // ── State ──────────────────────────────────────────────────────────────
@@ -18,6 +18,8 @@ export const useServerStore = defineStore('server', () => {
   const serverOnline = ref(true);      // HTTP reachable?
   const serverVersion= ref<string>('');
   const lastEventAt  = ref<number>(0);
+  const clockStatus  = ref<ClockStatus | null>(null);
+  const statusPending = ref(true);
 
   // ── Getters ────────────────────────────────────────────────────────────
   const connectedClients = computed(() => clients.value.filter((c) => c.status === 'connected'));
@@ -45,19 +47,6 @@ export const useServerStore = defineStore('server', () => {
       serverOnline.value = false;
     } finally {
       loading.value = false;
-    }
-  }
-
-  async function fetchStatus() {
-    try {
-      const st = await api.status();
-      uptime.value = st.uptime_s;
-      serverVersion.value = st.version;
-      serverOnline.value = true;
-      return true;
-    } catch {
-      serverOnline.value = false;
-      return false;
     }
   }
 
@@ -112,9 +101,14 @@ export const useServerStore = defineStore('server', () => {
         break;
 
       case 'client_group_changed':
-        clients.value = clients.value.map((c) =>
-          c.id === event.client_id ? { ...c, group_id: event.group_id } : c,
-        );
+        clients.value = clients.value.map((c) => {
+          if (c.id !== event.client_id) return c;
+          return {
+            ...c,
+            group_id: event.group_id,
+            health: c.health && { ...c.health, group_comparison_error_us: null },
+          };
+        });
         groups.value = groups.value.map((g) => ({
           ...g,
           client_ids: g.id === event.group_id
@@ -182,10 +176,13 @@ export const useServerStore = defineStore('server', () => {
   let wsClose: (() => void) | null = null;
   let liveRequested = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let healthPollTimer: ReturnType<typeof setInterval> | null = null;
+  let statusPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let statusRequest: AbortController | null = null;
   let reconnectAttempt = 0;
 
   const MAX_BACKOFF_MS = 30000;
+  const STATUS_POLL_MS = 5000;
+  const STATUS_TIMEOUT_MS = 4000;
 
   function startLiveUpdates() {
     liveRequested = true;
@@ -227,36 +224,65 @@ export const useServerStore = defineStore('server', () => {
     connected.value = false;
     connecting.value = false;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    if (healthPollTimer) { clearInterval(healthPollTimer); healthPollTimer = null; }
+    stopStatusPolling();
   }
 
-  /** Call when the app mounts to begin both WS + health polling */
-  function init() {
-    loadAll();
-    fetchStatus();
-    startLiveUpdates();
-    if (healthPollTimer) clearInterval(healthPollTimer);
-    healthPollTimer = setInterval(async () => {
-      const wasOffline = !serverOnline.value;
-      const ok = await fetchStatus();
-      if (ok && wasOffline) {
-        // Server just came back (e.g. after restart) → reload everything
-        await loadAll();
-      }
-      // If we haven't received an event in 30s but HTTP is fine, restart WS
-      if (ok && connected.value && Date.now() - lastEventAt.value > 30000) {
+  function stopStatusPolling() {
+    if (statusPollTimer) clearTimeout(statusPollTimer);
+    statusPollTimer = null;
+    statusRequest?.abort();
+    statusRequest = null;
+    clockStatus.value = null;
+  }
+
+  async function pollStatus() {
+    statusPollTimer = null;
+    const request = new AbortController();
+    statusRequest = request;
+    const timeout = setTimeout(() => request.abort(), STATUS_TIMEOUT_MS);
+    let status: ServerStatus | null = null;
+    try {
+      status = await api.status(request.signal);
+    } catch {
+      // A restart can make the status endpoint temporarily unreachable.
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    if (statusRequest !== request) return;
+    statusRequest = null;
+    statusPending.value = false;
+    const wasOffline = !serverOnline.value;
+    serverOnline.value = status !== null;
+    clockStatus.value = status?.clock ?? null;
+    if (status) {
+      uptime.value = status.uptime_s;
+      serverVersion.value = status.version;
+      if (wasOffline) void loadAll();
+      // If we haven't received an event in 30s but HTTP is fine, restart WS.
+      if (connected.value && Date.now() - lastEventAt.value > 30000) {
         wsClose?.();
         wsClose = null;
         connected.value = false;
         startLiveUpdates();
       }
-    }, 5000);
+    }
+    statusPollTimer = setTimeout(pollStatus, STATUS_POLL_MS);
+  }
+
+  /** Call when the app mounts to begin both WS + health polling */
+  function init() {
+    stopStatusPolling();
+    statusPending.value = true;
+    loadAll();
+    startLiveUpdates();
+    void pollStatus();
   }
 
   return {
     clients, groups, streams, uptime, loading, error, streamLevels,
-    connected, connecting, serverOnline, serverVersion, lastEventAt,
+    connected, connecting, serverOnline, serverVersion, lastEventAt, clockStatus, statusPending,
     connectedClients, clientsById, streamsById,
-    loadAll, fetchStatus, applyEvent, startLiveUpdates, stopLiveUpdates, init,
+    loadAll, applyEvent, startLiveUpdates, stopLiveUpdates, init,
   };
 });

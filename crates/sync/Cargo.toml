@@ -11,3 +11,9 @@ rubato        = { workspace = true }
 parking_lot   = "0.12"
 sonium-protocol = { version = "0.1.61", path = "../protocol" }
 tracing       = { workspace = true }
+anyhow        = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+tempfile = "3"
+tokio = { workspace = true }

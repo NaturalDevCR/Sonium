@@ -134,9 +134,11 @@ impl ArqReceiver {
 
             // Read next UDP datagram.
             let mut buf = vec![0u8; 65_535];
-            match timeout(Duration::from_millis(100), self.socket.recv(&mut buf)).await {
-                Ok(Ok(n)) => {
-                    self.process_datagram(&buf[..n]).await?;
+            match timeout(Duration::from_millis(100), self.socket.recv_from(&mut buf)).await {
+                Ok(Ok((n, from))) => {
+                    if from == self.server_addr {
+                        self.process_datagram(&buf[..n]).await?;
+                    }
                     self.process_nack_timer().await?;
                 }
                 Ok(Err(e)) => {
@@ -240,6 +242,15 @@ impl ArqReceiver {
     /// Handle an incoming FEC parity packet.
     async fn handle_fec_packet(&mut self, data: &[u8]) -> Result<()> {
         let fec = FecPacket::decode(data)?;
+        if self.ssrc != 0 && fec.ssrc != self.ssrc {
+            debug!(
+                ssrc = fec.ssrc,
+                expected_ssrc = self.ssrc,
+                "Ignoring FEC packet for different SSRC"
+            );
+            return Ok(());
+        }
+
         let base = fec.base_seq;
 
         // Cache the FEC packet.
@@ -278,15 +289,6 @@ impl ArqReceiver {
 
     /// Try to recover a missing packet using FEC.
     async fn try_fec_recovery(&mut self, fec: &FecPacket) -> Result<()> {
-        if self.ssrc != 0 && fec.ssrc != self.ssrc {
-            debug!(
-                ssrc = fec.ssrc,
-                expected_ssrc = self.ssrc,
-                "Ignoring FEC packet for different SSRC"
-            );
-            return Ok(());
-        }
-
         // Find which sequence numbers in this group are missing from payloads
         // we have actually received. Gaps are eligible for FEC recovery.
         let mut missing_seqs = Vec::new();

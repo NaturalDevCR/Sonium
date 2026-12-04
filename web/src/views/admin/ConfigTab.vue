@@ -2,6 +2,8 @@
 import { ref, shallowRef, onMounted, computed, watch } from 'vue';
 import { useAuthStore } from '@/stores/auth';
 import { api } from '@/lib/api';
+import ClockSynchronization from '@/components/ClockSynchronization.vue';
+import OperatingProfilePreview from './OperatingProfilePreview.vue';
 import { Codemirror } from 'vue-codemirror';
 import { oneDark } from '@codemirror/theme-one-dark';
 import { StreamLanguage } from '@codemirror/language';
@@ -15,6 +17,7 @@ const auth = useAuthStore();
 const value   = ref('');
 const saved   = ref('');
 const loading = ref(true);
+const configLoaded = ref(false);
 const saving  = ref(false);
 const restarting = ref(false);
 const status  = ref<{ type: 'success' | 'error'; msg: string } | null>(null);
@@ -22,7 +25,8 @@ const validationError = ref<string | null>(null);
 
 onMounted(async () => {
   try {
-    value.value = saved.value = await api.configRaw();
+    value.value = saved.value = await api.configRaw({ allowMissing: true });
+    configLoaded.value = true;
   } catch (e) {
     status.value = { type: 'error', msg: String(e) };
   } finally {
@@ -43,17 +47,24 @@ watch(value, (newVal) => {
 
 async function save() {
   if (validationError.value) return;
+  const draft = value.value;
   saving.value = true;
   status.value = null;
   try {
-    await api.saveConfigRaw(value.value);
-    saved.value  = value.value;
+    await api.saveConfigRaw(draft);
+    saved.value = draft;
     status.value = { type: 'success', msg: 'Config saved. Restart Sonium server to apply these changes.' };
   } catch (e) {
     status.value = { type: 'error', msg: String(e) };
   } finally {
     saving.value = false;
   }
+}
+
+function useProfileDraft(draft: string, source: string) {
+  if (value.value !== source || saving.value || restarting.value || !auth.isAdmin) return;
+  value.value = draft;
+  status.value = { type: 'success', msg: 'Profile draft copied to the editor. Review it and save to store the changes.' };
 }
 
 function reset() {
@@ -150,6 +161,13 @@ async function restartServer() {
       </div>
     </Transition>
 
+    <OperatingProfilePreview
+      v-if="configLoaded && auth.isAdmin"
+      :config="value"
+      :disabled="saving || restarting"
+      @use-draft="useProfileDraft"
+    />
+
     <!-- Loading skeleton -->
     <div v-if="loading" class="card p-4 animate-pulse space-y-2">
       <div v-for="i in 8" :key="i" class="h-3.5 bg-slate-800 rounded" :style="{ width: (40 + i * 6) % 85 + '%' }"></div>
@@ -166,7 +184,6 @@ async function restartServer() {
       <Codemirror
         v-model="value"
         :extensions="extensions"
-        :autofocus="true"
         :indent-with-tab="false"
         :tab-size="2"
         style="height: auto; min-height: 400px; font-family: monospace; font-size: 14px;"
@@ -176,6 +193,25 @@ async function restartServer() {
     <p class="text-xs text-slate-600">
       Sonium validates the TOML before saving. Changes are applied on the next restart; use restart server when Sonium is supervised and should come back automatically.
     </p>
+
+    <ClockSynchronization>
+      <div class="space-y-2 border-t border-white/[0.06] pt-3 text-xs text-slate-400">
+        <p>
+          Set <code class="text-slate-200">sync.mode</code> in <code>[sync]</code> to
+          <code>"native"</code> (default), <code>"system"</code>, <code>"ptp_software"</code>, or <code>"ptp_hardware"</code>.
+          The system and PTP modes require Linux and a verified external time service.
+        </p>
+        <p>
+          For either PTP mode, set <code class="text-slate-200">sync.ptp.interface</code> in <code>[sync.ptp]</code>
+          to the LinuxPTP follower’s network interface. Match its domain, profile, transport, and management socket.
+        </p>
+        <p>
+          For hardware PTP, set <code class="text-slate-200">sync.ptp.clock_device</code> to <code>"auto"</code>
+          to discover the associated PTP hardware clock, or specify its exact path, such as <code>"/dev/ptp2"</code>.
+          Save and restart Sonium to apply clock changes.
+        </p>
+      </div>
+    </ClockSynchronization>
   </div>
 </template>
 

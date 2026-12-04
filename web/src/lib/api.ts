@@ -43,6 +43,8 @@ export interface UserView {
   role:     'admin' | 'operator' | 'viewer';
 }
 
+export type ClockMode = 'native' | 'system' | 'ptp_software' | 'ptp_hardware';
+
 export interface HealthReport {
   underrun_count:   number;
   overrun_count:    number;
@@ -77,16 +79,29 @@ export interface HealthReport {
   resample_ratio_ppm_commanded?: number;
   resample_ratio_ppm_applied?: number;
   arq_fec_combined_recovery_pct?: number;
+  clock_uncertainty_us?: number | null;
+  audio_device_drift_ppm?: number | null;
+  playout_deadline_misses?: number | null;
+  effective_clock_mode?: ClockMode | null;
+  group_comparison_error_us?: number | null;
+  playout_sampled?: boolean | null;
 }
 
-export type SyncState = 'sync_ok' | 'sync_degraded' | 'sync_unstable';
+export type SyncState = 'sync_ok' | 'sync_degraded' | 'sync_unstable' | 'sync_unknown';
+
+export function hasPlayoutSamples(h?: HealthReport | null): boolean {
+  if (!h) return false;
+  return h.playout_sampled ?? [h.playout_error_us_p50, h.playout_error_us_p95, h.playout_error_us_p99]
+    .some(error => error != null && error > 0);
+}
 
 export function syncStateFromHealth(h?: HealthReport | null): SyncState {
-  if (!h) return 'sync_unstable';
-  const absSkew = Math.abs(h.sync_error_to_group_us ?? 0);
-  const p95 = h.playout_error_us_p95 ?? 0;
-  if (absSkew <= 2_000 && p95 <= 2_000) return 'sync_ok';
-  if (absSkew <= 10_000 && p95 <= 5_000) return 'sync_degraded';
+  const groupError = h?.group_comparison_error_us;
+  const p95 = hasPlayoutSamples(h) ? h?.playout_error_us_p95 : undefined;
+  if (groupError == null && p95 == null) return 'sync_unknown';
+  const absGroupError = Math.abs(groupError ?? 0);
+  if (absGroupError <= 2_000 && (p95 ?? 0) <= 2_000) return 'sync_ok';
+  if (absGroupError <= 10_000 && (p95 ?? 0) <= 5_000) return 'sync_degraded';
   return 'sync_unstable';
 }
 
@@ -164,6 +179,38 @@ export interface ServerStatus {
   clients:  number;
   groups:   number;
   streams:  number;
+  clock?: ClockStatus | null;
+}
+
+export interface ClockStatus {
+  configured_mode: ClockMode;
+  effective_mode: ClockMode | null;
+  state: 'native' | 'synchronized' | 'holdover' | 'unavailable';
+  recovery: 'normal' | 'fallback' | 'qualifying' | 'waiting';
+  recovering_mode?: ClockMode | null;
+  providers: {
+    mode: ClockMode;
+    authorized: boolean;
+    status: 'available' | 'unavailable' | 'unsupported' | 'unchecked';
+    warning?: string | null;
+  }[];
+  interface?: string | null;
+  configured_phc?: string | null;
+  phc_device?: string | null;
+  ptp_domain?: number | null;
+  grandmaster?: string | null;
+  hardware_timestamping?: boolean | null;
+  offset_us?: number | null;
+  uncertainty_us?: number | null;
+  drift_ppm?: number | null;
+  frequency_correction_ppm?: number | null;
+  last_sync_age_ms?: number | null;
+  holdover_ms?: number | null;
+  path_delay_ns?: number | null;
+  fallback_history: { at_ms: number; from: ClockMode; to: ClockMode }[];
+  warning?: string | null;
+  fallback_total: number;
+  discontinuities_total: number;
 }
 
 export interface DependencyInfo {
@@ -218,6 +265,81 @@ export interface ConfigReloadReport {
   restart_required: string[];
 }
 
+export interface ProfileValues {
+  clock_mode: string;
+  fallback: string[];
+  transport: string;
+  buffer_ms: number;
+  chunk_ms: number;
+  output_prefill_ms: number;
+  auto_buffer: boolean;
+  auto_buffer_step_down_ms?: number;
+  strict_clock: boolean;
+  strict_transport: boolean;
+}
+
+export interface ProfileSelection {
+  name: string;
+  version: number;
+  allow_experimental: boolean;
+}
+
+export interface ProfileSummary {
+  name: string;
+  label: string;
+  description: string;
+  latency_target_ms: [number, number] | null;
+  clock_mode: string | null;
+  transport: string | null;
+  experimental: boolean;
+}
+
+export interface ProfileEffective {
+  clock_mode: ClockMode | null;
+  transport: string | null;
+  observed_clients: number;
+  max_device_latency_ms: number | null;
+  max_playout_error_p95_ms: number | null;
+}
+
+export interface ProfileCatalog {
+  version: number;
+  profiles: ProfileSummary[];
+  running: ProfileValues | null;
+  running_selection?: ProfileSelection | null;
+  effective?: ProfileEffective | null;
+}
+
+export interface ProfilePreviewRequest {
+  config: string;
+  profile?: ProfileSelection;
+}
+
+export interface ProfilePreview {
+  draft: string;
+  selection: ProfileSelection | null;
+  status: 'available' | 'available_with_warnings' | 'experimental' | 'unsupported' | 'degraded';
+  valid: boolean;
+  values: ProfileValues | null;
+  overrides: string[];
+  warnings: string[];
+  recommendation: { name: string; reason: string } | null;
+  requires_restart: boolean;
+  effective?: ProfileEffective | null;
+  latency_target_ms?: [number, number] | null;
+}
+
+export type ProfileDocumentEdit =
+  | { action: 'create'; name: string; base: string }
+  | { action: 'duplicate' | 'rename'; source: string; name: string }
+  | { action: 'import'; name: string; definition: string }
+  | { action: 'export'; name: string };
+
+export interface ProfileDocumentResult {
+  draft: string;
+  exported: string | null;
+}
+
 export type Event =
   | { type: 'client_connected';    client: Client }
   | { type: 'client_disconnected'; client_id: string }
@@ -244,20 +366,23 @@ interface WsTicketResponse {
 
 // ── HTTP helpers ──────────────────────────────────────────────────────────
 
-async function get<T>(path: string): Promise<T> {
-  const r = await fetch(`${BASE}${path}`, { headers: authHeaders() });
+type GetOptions = Pick<RequestInit, 'signal' | 'cache'> & { quiet?: boolean };
+
+async function get<T>(path: string, { quiet, ...options }: GetOptions = {}): Promise<T> {
+  const r = await fetch(`${BASE}${path}`, { ...options, headers: authHeaders() });
   if (r.status === 401) handleUnauthorized();
   if (!r.ok) {
     const msg = `${path}: ${r.status} ${r.statusText}`;
-    emitError(msg);
+    if (!quiet) emitError(msg);
     throw new Error(msg);
   }
   return parseJson<T>(r, `GET ${path}`);
 }
 
-async function getText(path: string): Promise<string> {
+async function getText(path: string, { allowMissing = false } = {}): Promise<string> {
   const r = await fetch(`${BASE}${path}`, { headers: authHeaders() });
   if (r.status === 401) handleUnauthorized();
+  if (allowMissing && r.status === 404) return '';
   if (!r.ok) throw new Error(`GET ${path}: ${r.status}`);
   return r.text();
 }
@@ -276,11 +401,12 @@ async function patch(path: string, body: unknown): Promise<void> {
   }
 }
 
-async function post<T>(path: string, body: unknown): Promise<T> {
+async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const r = await fetch(`${BASE}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body),
+    signal,
   });
   if (r.status === 401) handleUnauthorized();
   if (!r.ok) {
@@ -337,7 +463,7 @@ async function postText(path: string, body: string): Promise<string | null> {
 // ── API functions ─────────────────────────────────────────────────────────
 
 export const api = {
-  status:      ()                                           => get<ServerStatus>('/status'),
+  status:      (signal?: AbortSignal)                       => get<ServerStatus>('/status', { signal, cache: 'no-store', quiet: true }),
   clients:     ()                                           => get<Client[]>('/clients'),
   groups:      ()                                           => get<Group[]>('/groups'),
   streams:     ()                                           => get<Stream[]>('/streams'),
@@ -389,10 +515,16 @@ export const api = {
   deleteUser: (id: string) => del(`/users/${id}`),
 
   // ── Config ──────────────────────────────────────────────────────────────
-  configRaw:      ()             => getText('/config/raw'),
+  configRaw:      (options?: { allowMissing?: boolean }) => getText('/config/raw', options),
   saveConfigRaw:  (toml: string) => put('/config/raw', toml, 'text/plain'),
   validateConfig: (toml: string) => postText('/config/validate', toml),
   reloadConfig:   ()             => post<ConfigReloadReport>('/config/reload', {}),
+  profiles: (signal?: AbortSignal) =>
+    get<ProfileCatalog>('/config/profiles', { signal, quiet: true, cache: 'no-store' }),
+  previewProfile: (request: ProfilePreviewRequest, signal?: AbortSignal) =>
+    post<ProfilePreview>('/config/profiles/preview', request, signal),
+  editProfileDocument: (request: { config: string; edit: ProfileDocumentEdit }, signal?: AbortSignal) =>
+    post<ProfileDocumentResult>('/config/profiles/document', request, signal),
 
   // ── Discovery ───────────────────────────────────────────────────────────
   scanSubnet: (cidr: string, port = 1710) =>

@@ -134,6 +134,7 @@ async fn require_operator(
 struct StatusResponse {
     version: &'static str,
     uptime_s: i64,
+    clock: crate::clock_status::ClockStatus,
     clients: usize,
     groups: usize,
     streams: usize,
@@ -143,6 +144,7 @@ async fn get_status(State(s): State<AppState>) -> Json<StatusResponse> {
     Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         uptime_s: s.uptime_secs(),
+        clock: s.clock_status(),
         clients: s.all_clients().len(),
         groups: s.all_groups().len(),
         streams: s.all_streams().len(),
@@ -402,8 +404,10 @@ async fn patch_transport(
                 .into_response()
         }
     };
-    s.set_transport_mode(mode);
-    StatusCode::NO_CONTENT.into_response()
+    match s.set_transport_mode(mode) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+    }
 }
 
 // ── Streams ───────────────────────────────────────────────────────────────
@@ -414,17 +418,9 @@ async fn get_streams(State(s): State<AppState>) -> impl IntoResponse {
 
 // ── Announcements ────────────────────────────────────────────────────────
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(i64::MAX)
-}
-
 fn announcement_error(error: AnnouncementError) -> Response {
     let status = match error {
+        AnnouncementError::ClockUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         AnnouncementError::NotFound(_) => StatusCode::NOT_FOUND,
         AnnouncementError::QueueDepthExceeded(_) | AnnouncementError::QueueDurationExceeded(_) => {
             StatusCode::TOO_MANY_REQUESTS
@@ -438,7 +434,7 @@ fn announcement_error(error: AnnouncementError) -> Response {
 }
 
 async fn get_announcements(State(s): State<AppState>) -> impl IntoResponse {
-    s.expire_announcements(now_ms());
+    s.expire_presentation_announcements();
     Json(s.all_announcements())
 }
 
@@ -446,8 +442,8 @@ async fn post_announcement(
     State(s): State<AppState>,
     Json(intent): Json<AnnouncementIntent>,
 ) -> Response {
-    s.expire_announcements(now_ms());
-    match s.admit_announcement(intent, now_ms()) {
+    s.expire_presentation_announcements();
+    match s.admit_announcement_on_presentation(intent) {
         Ok(admission) => {
             let status = if admission.duplicate {
                 StatusCode::OK
@@ -461,7 +457,7 @@ async fn post_announcement(
 }
 
 async fn delete_announcement(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    s.expire_announcements(now_ms());
+    s.expire_presentation_announcements();
     match s.cancel_announcement(&id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => announcement_error(error),
@@ -479,7 +475,7 @@ async fn post_announcement_lifecycle(
     Path(id): Path<String>,
     Json(body): Json<AnnouncementLifecycleBody>,
 ) -> Response {
-    s.expire_announcements(now_ms());
+    s.expire_presentation_announcements();
     match s.acknowledge_announcement(&id, &body.group_id, body.lifecycle) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => announcement_error(error),

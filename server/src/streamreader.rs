@@ -295,7 +295,7 @@ async fn run_meta(
             .map(|(i, _)| i);
 
         if active_idx == Some(tagged.idx) {
-            bc.publish(tagged.frame.wire_bytes);
+            bc.publish(tagged.frame.wire_bytes, tagged.frame.epoch);
             if !is_playing {
                 is_playing = true;
                 state.set_stream_status(&stream.id, StreamStatus::Playing);
@@ -878,6 +878,48 @@ fn reopen_backoff(attempt: u32) -> Duration {
 
 // ── Core read loop (with idle detection) ─────────────────────────────────
 
+/// A raw PCM source has no capture timestamps. Pace bursts at the audio
+/// rate and keep packet stamps contiguous through ordinary input jitter.
+struct PcmCadence {
+    packet_us: u64,
+    next: Option<(uuid::Uuid, i64)>,
+}
+
+impl PcmCadence {
+    fn new(format: sonium_common::SampleFormat, packet_bytes: usize) -> Self {
+        let samples_us = format.frame_count(packet_bytes) as u64 * 1_000_000;
+        Self {
+            packet_us: samples_us.div_ceil(u64::from(format.rate)),
+            next: None,
+        }
+    }
+
+    async fn stamp(&mut self, state: &ServerState) -> Option<(uuid::Uuid, Timestamp)> {
+        let epoch = state.presentation_epoch();
+        let observed = epoch.media_now_us()?;
+        let mut planned = self
+            .next
+            .filter(|&(id, stamp)| id == epoch.id && observed.abs_diff(stamp) <= self.packet_us)
+            .map_or(observed, |(_, stamp)| stamp);
+        if planned > observed {
+            // Holding one packet here applies backpressure to pipes and TCP
+            // sources without adding a second unbounded media queue.
+            let delay = Duration::from_micros(planned.abs_diff(observed));
+            tokio::select! {
+                _ = epoch.retired() => return None,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            let now = epoch.media_now_us()?;
+            if now.abs_diff(planned) > self.packet_us {
+                planned = now;
+            }
+        }
+
+        self.next = Some((epoch.id, planned.saturating_add(self.packet_us as i64)));
+        Some((epoch.id, Timestamp::from_micros(planned)))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_reader<R: AsyncRead + Unpin>(
     mut src: R,
@@ -892,6 +934,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
     chunk_ms: u32,
 ) -> ReaderEnd {
     let silence_pcm: Vec<i16> = vec![0i16; pcm_buf.len() / 2];
+    let mut cadence = PcmCadence::new(encoder.sample_format(), pcm_buf.len());
     let mut is_idle = false;
     let level_interval = tokio::time::Duration::from_millis(100);
     let mut last_level = tokio::time::Instant::now()
@@ -932,6 +975,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                         // Emit silence frames at chunk_ms intervals until data returns.
                         let mut tick =
                             tokio::time::interval(Duration::from_millis(chunk_ms as u64));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         tick.tick().await; // discard immediate first tick
                         loop {
                             tokio::select! {
@@ -960,8 +1004,10 @@ async fn run_reader<R: AsyncRead + Unpin>(
                                 _ = tick.tick() => {
                                     enc_buf.clear();
                                     if encoder.encode(&silence_pcm, enc_buf).is_ok() {
-                                        let chunk = WireChunk::new(Timestamp::now(), enc_buf.clone());
-                                        bc.publish(Bytes::from(Message::WireChunk(chunk).encode()));
+                                        if let Some((generation, timestamp)) = cadence.stamp(state).await {
+                                            let chunk = WireChunk::new(timestamp, enc_buf.clone());
+                                            bc.publish(Bytes::from(Message::WireChunk(chunk).encode()), generation);
+                                        }
                                     }
                                 }
                             }
@@ -1016,13 +1062,16 @@ async fn run_reader<R: AsyncRead + Unpin>(
             continue;
         }
 
-        let chunk = WireChunk::new(Timestamp::now(), enc_buf.clone());
+        let Some((generation, timestamp)) = cadence.stamp(state).await else {
+            continue;
+        };
+        let chunk = WireChunk::new(timestamp, enc_buf.clone());
         debug!(
             stream = stream_id,
             bytes = enc_buf.len(),
             "Broadcasting frame"
         );
-        bc.publish(Bytes::from(Message::WireChunk(chunk).encode()));
+        bc.publish(Bytes::from(Message::WireChunk(chunk).encode()), generation);
 
         // ── VU meter: emit StreamLevel ~10×/s ────────────────────────────
         let now = tokio::time::Instant::now();
@@ -1122,6 +1171,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pcm_burst_keeps_wire_timestamps_one_packet_apart() {
+        let fmt = sonium_common::SampleFormat::new(8_000, 16, 1);
+        let (reader, mut writer) = tokio::io::duplex(512);
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let broadcaster = Arc::new(Broadcaster::new("default", 1000));
+        let mut frames = broadcaster.subscribe();
+        let mut burst = vec![1u8; 160];
+        burst.extend([2u8; 160]);
+        burst.extend([3u8; 160]);
+        writer.write_all(&burst).await.unwrap();
+        drop(writer);
+
+        let started = std::time::Instant::now();
+        let task = tokio::spawn(async move {
+            let mut encoder = make_encoder("pcm", fmt).unwrap();
+            run_reader(
+                reader,
+                &mut *encoder,
+                broadcaster,
+                &mut [0; 160],
+                &mut Vec::new(),
+                "default",
+                &state,
+                None,
+                false,
+                10,
+            )
+            .await
+        });
+        let mut stamps = Vec::new();
+        for value in 1..=3 {
+            let frame = timeout(Duration::from_secs(1), frames.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let payload = &frame.wire_bytes[sonium_protocol::header::HEADER_SIZE..];
+            let media = WireChunk::decode(payload).unwrap();
+            assert_eq!(media.data, vec![value; 160]);
+            stamps.push(media.timestamp.to_micros());
+        }
+        assert!(
+            stamps.windows(2).all(|times| times[1] - times[0] >= 10_000),
+            "back-to-back reads compressed the media schedule: {stamps:?}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(18),
+            "bursts should be paced before broadcast"
+        );
+        assert!(matches!(
+            task.await.unwrap(),
+            ReaderEnd::Eof {
+                received_frame: true
+            }
+        ));
+    }
+
+    #[tokio::test]
     async fn idle_reader_without_silence_waits_for_a_real_frame_before_playing() {
         let (reader, mut writer) = tokio::io::duplex(64);
         let state = Arc::new(ServerState::new(
@@ -1208,7 +1319,7 @@ mod tests {
         let task = tokio::spawn(run_meta(stream, output, state, registry));
         let publisher = tokio::spawn(async move {
             loop {
-                source.publish(Bytes::from_static(b"real-frame"));
+                source.publish(Bytes::from_static(b"real-frame"), uuid::Uuid::nil());
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });

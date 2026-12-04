@@ -21,6 +21,10 @@ still change between releases.
 - Client connected binary sensors.
 - Client health sensors for jitter, buffer depth, underruns, and related
   telemetry when health reporting is enabled.
+- Diagnostic entities for server clock state, configured and effective modes,
+  recovery, and timing uncertainty. Client timing uncertainty is available
+  when reported. Servers without clock diagnostics continue to provide
+  their existing entities.
 - Zone selector and latency offset controls per speaker.
 - Domain services to rename clients/groups and create/delete groups.
 - Bounded announcement and ducking support for automations and Music Assistant

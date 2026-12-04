@@ -44,7 +44,7 @@ enabled       = false         # Enable dynamic buffer tuning from health telemet
 min_ms        = 20            # Lower clamp for auto mode
 max_ms        = 3000          # Upper clamp for auto mode
 step_up_ms    = 120           # Increase step when underruns/jitter spikes appear
-step_down_ms  = 40            # Decrease step when playback remains stable
+step_down_ms  = 40            # Decrease step during stable playback (0 disables shrinking)
 cooldown_ms   = 8000          # Minimum delay between auto adjustments
 
 [server.transport]
@@ -239,6 +239,216 @@ timezone = "America/Costa_Rica"
 level = "info"
 ```
 
+## Operating profiles
+
+Select a versioned preset in **Admin → Config → Operating profiles**, or add
+a `[profile]` selection to the server or command-line client TOML.
+
+```toml
+[profile]
+name = "multiroom"
+version = 1
+```
+
+Sonium starts with its ordinary defaults, applies the preset, and then applies
+explicit TOML and CLI overrides. On the server, adaptive buffering runs within
+the configured bounds when enabled. On clients with a selected profile, raising
+the playback worker priority requires the top-level `realtime_priority = true`
+setting. The operating system determines whether it can grant the request.
+
+| Preset | Media and reference | Initial server buffer / chunk | Latency target |
+| --- | --- | --- | --- |
+| `multiroom` | TCP, native | 1,000 / 20 ms | 200–1,000 ms |
+| `balanced` | TCP, Linux system clock | 300 / 20 ms | 100–300 ms |
+| `professional` | RTP/UDP, software PTP | 200 / 10 ms | 20–100 ms |
+| `real_time` | RTP/UDP, strict hardware PTP | 200 / 10 ms | 2–10 ms |
+| `resilient` | Experimental RIST, ordered clock recovery | 500 / 20 ms | 100–500 ms |
+| `custom` | Administrator-selected | Ordinary defaults and overrides | Administrator-selected |
+
+The latency ranges are engineering targets. The preview separately reports
+sampled software playout error and audio device latency when clients provide them.
+Physical latency and alignment require calibrated audio measurements.
+
+Balanced uses the verified Linux system clock. Set `[sync] fallback = ["native"]`
+to authorize a native fallback. Professional and Real-Time require a local
+`[sync.ptp]` configuration on each PTP host. Real-Time additionally requires
+hardware timestamping and a usable PHC, and admits hardware-PTP peers that
+negotiate RTP/UDP. Use `allow_experimental = true` under `[profile]` to authorize
+RIST. Resilient can grow the buffer within configured bounds and defaults to
+keeping that delay for the rest of the session. It tries the system clock and
+then native by default. With
+`[sync.ptp]` configured, it tries compatible PTP modes first. An explicit
+`[sync]` mode and fallback list can set a different order.
+
+Preview shows the proposed settings and warnings. **Use draft** loads the TOML
+into the editor. **Save** stages the file. **Restart server** reconnects players
+and opens a fresh presentation generation. For admin-staged profile changes on
+writable storage, the server restores the previous configuration file if the
+clock or listeners fail startup checks. A supervisor such as systemd can then
+restart it automatically. Startup success and rollback outcomes are written to
+the server log.
+
+### Named profiles and scope
+
+The admin editor can create, duplicate, rename, import, and export named profiles.
+Exports contain the versioned profile definition. Keep host-specific settings
+such as PTP device paths and client audio devices in each host's TOML.
+
+```toml
+[profile]
+name = "lobby"
+version = 1
+
+[profiles.lobby]
+version = 1
+base = "multiroom"
+latency_target_ms = [300, 900]
+
+[profiles.lobby.server.audio]
+buffer_ms = 800
+
+[profiles.lobby.client]
+max_resample_correction_ppm = 400
+
+[profiles.lobby.stream]
+codec = "pcm"
+buffer_ms = 700
+
+[[streams]]
+id = "default"
+source = "-"
+profile = "lobby"
+```
+
+A server selection applies its `server` and `sync` settings. A client selection
+applies its `client` and `sync` settings locally. A stream selection applies
+preset packet and buffer defaults plus its `stream` settings. Stream profiles
+reject custom definitions containing shared clock, transport, or auto-buffer
+settings. To use a stream profile for a group, route the group to that stream.
+Groups sharing a stream share its media format and presentation configuration.
+
+## Clock synchronization
+
+The server reads `[sync]` from `sonium.toml`. Each CLI client reads it from
+`sonium-client.toml` or the file supplied with `sonium-client --config`.
+Omitted clock settings without a selected profile use `native`, including on upgrades from configurations
+that predate `[sync]`. External-clock clients require the top-level setting
+`experimental_callback = true` (the default) so the callback can stop at the
+clock validity deadline. [Clock sync requirements](installation.md#clock-sync-requirements)
+
+### System clock
+
+To use the OS clock directly, add the following on the server and each
+system-mode client, then restart them.
+
+```toml
+[sync]
+mode = "system"
+max_uncertainty_ms = 50
+```
+
+`system` requires Linux with kernel clock discipline from an external time
+service. Sonium verifies that discipline through `adjtimex` and checks the
+client's alignment with the server. `max_uncertainty_ms` accepts 1–1,000 ms
+and applies to the local clock on each host. [Clock synchronization and recovery](../architecture/sync.md)
+
+### Fallback and recovery
+
+An empty fallback list is the default. To allow an unsupported or unhealthy
+system clock to use native synchronization, add these keys to `[sync]`:
+
+```toml
+[sync]
+mode = "system"
+fallback = ["native"]
+auto_recover = true
+recovery_stable_ms = 10000
+```
+
+Fallback order follows the list. Set `strict = true` with an empty list
+when the configured provider is required. A fallback must pass its own
+health and peer checks. `recovery_stable_ms` accepts 1,000–60,000 ms. Set
+`auto_recover = false` to keep a healthy fallback active. The server and
+client apply their own policies. Playback reconnects and re-buffers when
+the presentation generation changes.
+
+### Software PTP
+
+For a LinuxPTP software follower, configure the checked local interface and
+management socket on each PTP host. Run `ptp4l` in software timestamping mode
+as the system clock's time service and give the Sonium process access to the
+local management socket for `pmc` queries.
+
+```toml
+[sync]
+mode = "ptp_software"
+max_uncertainty_ms = 10
+
+[sync.ptp]
+interface = "enp1s0"
+domain = 7
+profile = "default"
+transport = "udp4"
+uds_path = "/var/run/ptp/ptp4l"
+max_holdover_ms = 3000
+arbitrary_timescale_is_utc = false
+```
+
+`profile` accepts `default` (E2E) or `default_p2p`. `transport` accepts
+`udp4`, `udp6`, or `l2`. `max_holdover_ms` accepts 0–30,000 ms, defaults to
+3,000, and is also constrained by the uncertainty budget. Set it to zero
+to stop when the monitor detects loss. Apply these settings with a restart.
+The [LinuxPTP deployment example](../architecture/sync.md#software-ptp-on-linux)
+covers daemon setup and management socket permissions.
+
+### Hardware PTP
+
+For a hardware follower, select `mode = "ptp_hardware"` and retain the
+matching domain, profile, transport, and interface in `[sync.ptp]`. Enable
+hardware timestamps in `ptp4l` and run `phc2sys` to discipline the system
+clock from the matching PHC. Give Sonium read access to the PHC device and
+access to the LinuxPTP management socket.
+Set `clock_device = "auto"` (the default) to discover the associated PHC.
+A canonical value such as `clock_device = "/dev/ptp2"` requires that exact
+kernel and LinuxPTP association. Hardware mode requires PTP timescale with
+a valid advertised UTC offset. See the
+[hardware PTP deployment example](../architecture/sync.md#hardware-ptp-on-linux)
+for the `ptp4l` and `phc2sys` commands and validation procedure.
+
+### Clock migration
+
+1. Keep the current TOML and `users.json` as a backup. Native installations
+   can keep `[sync]` omitted. Before selecting an external clock, qualify the
+   Linux time service, interface, and device access on each affected host.
+2. Edit the server TOML directly or use **Admin → Config** as an administrator.
+   Set each CLI client's mode in its own TOML file. Add `[sync.ptp]` whenever
+   the primary mode or a fallback uses PTP. Native clients can use Sonium's
+   timing exchanges with an external-clock server.
+3. Run `sonium-server --config /etc/sonium/sonium.toml --check-config` against the
+   file you intend to use, adjusting the path for your installation. This checks
+   TOML syntax and settings. Restart the server and any modified clients to
+   apply the clock changes. The admin UI can request a supervised server restart.
+   If every authorized clock provider fails to qualify at startup, the server
+   exits with an error.
+4. In **Admin → Health**, compare the configured and effective server modes and
+   inspect qualification, holdover, and fallback. Check the clients in the Sync
+   Monitor. Confirm physical playback alignment with calibrated simultaneous
+   audio capture when the deployment requires a timing target.
+
+To return an affected host to native sync, remove the `[sync]` and `[sync.ptp]`
+tables and restart the process. Clock mode is configured independently of
+transport and buffering. Named operating profiles are planned for Phase 8.
+Choose the settings individually today. [Operating profile roadmap](../architecture/clock-synchronization-plan.md#phase-8-preset-targets)
+
+## Client playback options
+
+### Audio device drift correction
+
+The top-level client setting `max_resample_correction_ppm` caps audio
+device rate correction on the f32 callback path with buffer targets up to
+50 ms. It defaults to 500 ppm and accepts 0–5,000 ppm. Set 0 to disable
+adaptive resampling.
+
 ### Same-Machine Server
 
 If the client runs on the same machine as the server, Sonium detects this
@@ -248,8 +458,9 @@ automatically for `localhost`/`127.0.0.1` connections. You can also force it:
 sonium-client --on-server 192.168.1.100
 ```
 
-When `--on-server` is active, network time sync is skipped (offset = 0) because
-both processes share the same system clock.
+In native mode, `--on-server` bypasses offset estimation when both processes
+share the same clock. A system-mode server may project a different timeline,
+so an updated client uses the native exchange when it sees the system marker.
 
 ### Bluetooth Latency Compensation
 

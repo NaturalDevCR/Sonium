@@ -212,7 +212,7 @@ fn get_used_devices(install_dir: &Path) -> Vec<String> {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "toml") {
                 if let Ok(contents) = fs::read_to_string(&path) {
-                    if let Ok(cfg) = toml::from_str::<ClientConfig>(&contents) {
+                    if let Ok(cfg) = ClientConfig::parse(&contents) {
                         if let Some(device) = cfg.device {
                             used.push(device);
                         }

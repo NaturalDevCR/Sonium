@@ -27,9 +27,11 @@
 //! [`TimeProvider`] is `Send + Sync`.  The atomic offset can be read by the
 //! audio playback thread without acquiring any lock.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::time_source::{ClockSnapshot, ClockState};
 
 const STALE_TIMEOUT_SECS: u64 = 60;
 
@@ -51,6 +53,7 @@ struct KalmanClock {
     /// 2×2 error-covariance matrix stored row-major.
     p: [[f64; 2]; 2],
     last_update: Option<Instant>,
+    last_sync: Option<Instant>,
     count: usize,
 }
 
@@ -62,17 +65,23 @@ impl KalmanClock {
             // High initial uncertainty → first measurement dominates.
             p: [[1e12, 0.0], [0.0, 1e6]],
             last_update: None,
+            last_sync: None,
             count: 0,
         }
     }
 
-    /// Feed one measurement and return the updated offset estimate (µs).
-    fn update(&mut self, measured_offset_us: f64) -> f64 {
+    /// Predict the current offset and incorporate the measurement if accepted.
+    fn update(&mut self, measured_offset_us: f64, observed_at: Instant) {
         let dt = self
             .last_update
-            .map(|t| t.elapsed().as_secs_f64().clamp(0.001, 60.0))
+            .map(|t| {
+                observed_at
+                    .duration_since(t)
+                    .as_secs_f64()
+                    .clamp(0.001, 60.0)
+            })
             .unwrap_or(0.1);
-        self.last_update = Some(Instant::now());
+        self.last_update = Some(observed_at);
 
         // ── Prediction step (state transition F = [[1, dt], [0, 1]]) ────────
         let pred_offset = self.offset + self.drift * dt;
@@ -99,12 +108,10 @@ impl KalmanClock {
             self.offset = pred_offset;
             self.drift = pred_drift;
             self.p = [[pp00, pp01], [pp10, pp11]];
-            return self.offset;
+            return;
         }
 
         // ── Update step (H = [1, 0], R = measurement noise) ─────────────────
-        // Use tighter R for UDP probes (called with is_udp=true elsewhere), but
-        // the same formula applies; callers can pass a pre-scaled diff.
         const R: f64 = 500_000.0; // (700 µs)²
         let s = pp00 + R;
         let k0 = pp00 / s;
@@ -120,7 +127,7 @@ impl KalmanClock {
         self.p[1][1] = pp11 - k1 * pp01;
 
         self.count += 1;
-        self.offset
+        self.last_sync = Some(observed_at);
     }
 
     fn clear(&mut self) {
@@ -134,6 +141,16 @@ impl KalmanClock {
     /// Current variance of the offset estimate (µs²).
     fn variance(&self) -> f64 {
         self.p[0][0]
+    }
+
+    fn state_at(&self, now: Instant) -> ClockState {
+        match self.last_sync {
+            Some(last) if now.duration_since(last) > Duration::from_secs(STALE_TIMEOUT_SECS) => {
+                ClockState::Stale
+            }
+            Some(_) => ClockState::Synchronized,
+            None => ClockState::Acquiring,
+        }
     }
 }
 
@@ -150,9 +167,8 @@ pub struct TimeProvider {
     /// Additional group-wide offset applied on top of the Kalman estimate.
     group_offset_us: Arc<AtomicI64>,
     kalman: parking_lot::Mutex<KalmanClock>,
-    last_sync: parking_lot::Mutex<Option<Instant>>,
     /// When true, client and server are on the same machine — skip network sync.
-    on_server: bool,
+    on_server: AtomicBool,
 }
 
 impl TimeProvider {
@@ -162,14 +178,13 @@ impl TimeProvider {
             offset_us: Arc::new(AtomicI64::new(0)),
             group_offset_us: Arc::new(AtomicI64::new(0)),
             kalman: parking_lot::Mutex::new(KalmanClock::new()),
-            last_sync: parking_lot::Mutex::new(None),
-            on_server: false,
+            on_server: AtomicBool::new(false),
         }
     }
 
     /// Mark this provider as "same machine" — skips network time sync.
-    pub fn set_on_server(&mut self, on_server: bool) {
-        self.on_server = on_server;
+    pub fn set_on_server(&self, on_server: bool) {
+        self.on_server.store(on_server, Ordering::Relaxed);
     }
 
     /// No-op kept for API compatibility.  The Kalman filter self-tunes.
@@ -182,18 +197,7 @@ impl TimeProvider {
     /// - `t_recv_us`         — local clock when the server echo was received
     /// - `server_latency_us` — `(t_server_recv − t_client_sent)` as reported by the server
     pub fn update(&self, t_sent_us: i64, t_recv_us: i64, server_latency_us: i64) {
-        if self.on_server {
-            return;
-        }
-        let rtt_us = t_recv_us - t_sent_us;
-        let diff_us = server_latency_us - (rtt_us / 2);
-
-        let mut kf = self.kalman.lock();
-        let new_offset = kf.update(diff_us as f64);
-        drop(kf);
-
-        self.offset_us.store(new_offset as i64, Ordering::Relaxed);
-        *self.last_sync.lock() = Some(Instant::now());
+        self.observe_at(t_sent_us, t_recv_us, server_latency_us, Instant::now(), 1);
     }
 
     /// Same as [`update`] but with a tighter measurement noise assumption
@@ -202,35 +206,73 @@ impl TimeProvider {
     /// Scales the diff by weighting it more aggressively — implemented by
     /// injecting two coincident samples so the Kalman gain is higher.
     pub fn update_udp(&self, t_sent_us: i64, t_recv_us: i64, server_latency_us: i64) {
-        if self.on_server {
+        self.observe_at(t_sent_us, t_recv_us, server_latency_us, Instant::now(), 2);
+    }
+
+    fn observe_at(
+        &self,
+        t_sent_us: i64,
+        t_recv_us: i64,
+        server_latency_us: i64,
+        observed_at: Instant,
+        weight: u8,
+    ) {
+        if self.on_server.load(Ordering::Relaxed) {
             return;
         }
-        let rtt_us = t_recv_us - t_sent_us;
-        let diff_us = server_latency_us - (rtt_us / 2);
+        let Some(rtt_us) = t_recv_us.checked_sub(t_sent_us).filter(|rtt| *rtt >= 0) else {
+            return;
+        };
+        let Some(diff_us) = server_latency_us.checked_sub(rtt_us / 2) else {
+            return;
+        };
 
         let mut kf = self.kalman.lock();
-        // Feed the measurement twice: halves effective R, giving UDP probes
-        // roughly 2× the weight of equivalent TCP probes.
-        kf.update(diff_us as f64);
-        let new_offset = kf.update(diff_us as f64);
-        drop(kf);
+        if kf
+            .last_update
+            .is_some_and(|previous| observed_at < previous)
+        {
+            return;
+        }
+        for _ in 0..weight {
+            kf.update(diff_us as f64, observed_at);
+        }
+        self.offset_us.store(kf.offset as i64, Ordering::Relaxed);
+    }
 
-        self.offset_us.store(new_offset as i64, Ordering::Relaxed);
-        *self.last_sync.lock() = Some(Instant::now());
+    // Diagnostics are collected off the audio thread, under one lock so that
+    // the state and estimator values describe the same update.
+    pub(crate) fn snapshot_at(&self, now: Instant) -> ClockSnapshot {
+        if self.on_server.load(Ordering::Relaxed) {
+            return ClockSnapshot {
+                state: ClockState::Synchronized,
+                offset_us: Some(0),
+                relative_drift_ppm: None,
+                offset_std_dev_us: None,
+                uncertainty_us: None,
+                last_sync: None,
+            };
+        }
+
+        let kf = self.kalman.lock();
+        ClockSnapshot {
+            state: kf.state_at(now),
+            offset_us: kf.last_sync.map(|_| kf.offset as i64),
+            relative_drift_ppm: kf.last_sync.map(|_| kf.drift),
+            offset_std_dev_us: kf.last_sync.map(|_| kf.variance().sqrt()),
+            uncertainty_us: None,
+            last_sync: kf.last_sync,
+        }
     }
 
     /// Convert a local timestamp (µs since UNIX epoch) to server time.
     pub fn to_server_time(&self, local_us: i64) -> i64 {
-        local_us
-            + self.offset_us.load(Ordering::Relaxed)
-            + self.group_offset_us.load(Ordering::Relaxed)
+        local_us.saturating_add(self.total_offset_us())
     }
 
     /// Convert a server timestamp (µs since UNIX epoch) to local time.
     pub fn to_local_time(&self, server_us: i64) -> i64 {
-        server_us
-            - self.offset_us.load(Ordering::Relaxed)
-            - self.group_offset_us.load(Ordering::Relaxed)
+        server_us.saturating_sub(self.total_offset_us())
     }
 
     /// Current estimated offset in microseconds (server − local), excluding group offset.
@@ -240,7 +282,7 @@ impl TimeProvider {
 
     /// Total offset including both Kalman and group correction.
     pub fn total_offset_us(&self) -> i64 {
-        self.offset_us.load(Ordering::Relaxed) + self.group_offset_us.load(Ordering::Relaxed)
+        self.offset_us().saturating_add(self.group_offset_us())
     }
 
     /// Current group offset in microseconds.
@@ -250,7 +292,7 @@ impl TimeProvider {
 
     /// Number of Kalman updates since the last [`reset`][Self::reset].
     pub fn sample_count(&self) -> usize {
-        if self.on_server {
+        if self.on_server.load(Ordering::Relaxed) {
             return 1;
         }
         self.kalman.lock().len()
@@ -264,25 +306,22 @@ impl TimeProvider {
         self.kalman.lock().variance()
     }
 
-    /// `true` if no sync has been received in the last 60 seconds.
+    /// `true` if no measurement has been accepted in the last 60 seconds.
     pub fn is_stale(&self) -> bool {
-        if self.on_server {
+        if self.on_server.load(Ordering::Relaxed) {
             return false;
         }
-        match *self.last_sync.lock() {
-            None => true,
-            Some(t) => t.elapsed() > Duration::from_secs(STALE_TIMEOUT_SECS),
-        }
+        self.kalman.lock().state_at(Instant::now()) != ClockState::Synchronized
     }
 
     /// Clear all samples and reset the offset to zero.
     ///
     /// Call this after a reconnect to avoid using stale measurements.
     pub fn reset(&self) {
-        self.kalman.lock().clear();
+        let mut kf = self.kalman.lock();
+        kf.clear();
         self.offset_us.store(0, Ordering::Relaxed);
         self.group_offset_us.store(0, Ordering::Relaxed);
-        *self.last_sync.lock() = None;
     }
 
     /// Apply an adaptive correction to the group offset.
@@ -430,5 +469,104 @@ mod tests {
         assert_eq!(tp.group_offset_us(), 50_000);
         tp.set_group_offset(-100_000);
         assert_eq!(tp.group_offset_us(), -50_000);
+    }
+
+    #[test]
+    fn invalid_timestamp_arithmetic_does_not_establish_sync() {
+        let tp = TimeProvider::new();
+        tp.update(10_000, 9_000, 5_000);
+        assert_eq!(tp.sample_count(), 0, "negative RTT is not an observation");
+        tp.update_udp(i64::MIN, i64::MAX, 5_000);
+        tp.update(0, 2, i64::MIN);
+        assert!(tp.is_stale());
+    }
+
+    #[test]
+    fn extreme_timestamp_translation_does_not_wrap() {
+        let tp = TimeProvider::new();
+        tp.set_group_offset(50_000);
+        assert_eq!(tp.to_server_time(i64::MAX), i64::MAX);
+        assert_eq!(tp.to_local_time(i64::MIN), i64::MIN);
+    }
+
+    #[test]
+    fn simulated_drift_and_jitter_baseline() {
+        let tp = TimeProvider::new();
+        let start = Instant::now();
+        let mut errors_us = Vec::new();
+        for index in 0i64..1_200 {
+            let elapsed_ms = index * 100;
+            let observed_at = start + Duration::from_millis(elapsed_ms as u64);
+            let true_offset_us = -3_000 + elapsed_ms * 35 / 1_000;
+            let path_jitter_us = (index % 7 - 3) * 100;
+            let sent_us = 1_700_000_000_000_000 + elapsed_ms * 1_000;
+            tp.observe_at(
+                sent_us,
+                sent_us + 4_000,
+                2_000 + path_jitter_us + true_offset_us,
+                observed_at,
+                1,
+            );
+            errors_us.push((tp.offset_us() - true_offset_us).abs());
+        }
+
+        errors_us.sort_unstable();
+        assert!(errors_us[1_139] < 100, "p95 absolute offset error");
+        assert!(errors_us[1_199] < 350, "worst absolute offset error");
+        let final_sample = start + Duration::from_millis(119_900);
+        let drift = tp.snapshot_at(final_sample).relative_drift_ppm.unwrap();
+        assert!((drift - 35.0).abs() < 3.0, "estimated drift: {drift} ppm");
+        println!(
+            "Native simulation absolute offset error (µs): p50={} p95={} p99={} max={}, drift={drift:.2} ppm",
+            errors_us[599], errors_us[1_139], errors_us[1_187], errors_us[1_199],
+        );
+    }
+
+    #[test]
+    fn simulated_path_asymmetry_biases_a_zero_offset_clock() {
+        let tp = TimeProvider::new();
+        let start = Instant::now();
+        for seconds in 0..30 {
+            let sent_us = seconds as i64 * 1_000_000;
+            // Both clocks agree. The forward leg takes 8 ms and the return 2 ms.
+            tp.observe_at(
+                sent_us,
+                sent_us + 10_000,
+                8_000,
+                start + Duration::from_secs(seconds),
+                1,
+            );
+        }
+        assert!((tp.offset_us() - 3_000).abs() <= 1);
+    }
+
+    #[test]
+    fn rejected_udp_probe_does_not_refresh_the_last_sync() {
+        let tp = TimeProvider::new();
+        let start = Instant::now();
+        for seconds in 0..21 {
+            tp.observe_at(0, 4_000, 2_000, start + Duration::from_secs(seconds), 1);
+        }
+        let last_good = start + Duration::from_secs(20);
+        let expired_at = last_good + Duration::from_secs(61);
+        tp.observe_at(0, 4_000, 502_000, expired_at, 2);
+        let snapshot = tp.snapshot_at(expired_at);
+        assert_eq!(snapshot.state, ClockState::Stale);
+        assert_eq!(snapshot.last_sync, Some(last_good));
+        assert_eq!(snapshot.offset_us, Some(0));
+        assert_eq!(tp.sample_count(), 21);
+
+        let next_sample = expired_at + Duration::from_secs(1);
+        tp.observe_at(0, 4_000, 2_000, next_sample, 2);
+        let snapshot = tp.snapshot_at(next_sample);
+        assert_eq!(snapshot.state, ClockState::Synchronized);
+        assert_eq!(snapshot.last_sync, Some(next_sample));
+        assert_eq!(tp.sample_count(), 23);
+
+        tp.reset();
+        let snapshot = tp.snapshot_at(next_sample);
+        assert_eq!(snapshot.state, ClockState::Acquiring);
+        assert_eq!(snapshot.last_sync, None);
+        assert_eq!(snapshot.offset_us, None);
     }
 }

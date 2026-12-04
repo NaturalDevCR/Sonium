@@ -1,8 +1,8 @@
 # Quick Start
 
-This path gets one server and one client playing a test tone. It is the best way
-to prove that networking, decoding, and audio output all work before wiring in a
-real music source.
+This path gets one server and one client playing a test tone so you can check
+networking, decoding, and audio output before connecting a music source. The
+default `native` clock mode synchronizes clients with Sonium's timing exchanges.
 
 ## 1. Install or Build
 
@@ -122,6 +122,7 @@ In the web UI, you should see:
 - controls for volume, mute, latency, group assignment, and EQ
 - admin tools for stream config, log filtering, and restart prompts if you log in
   as an admin
+- the configured and effective clock modes in **Admin → Health**
 
 If the client connects but you hear nothing, check the local audio device:
 
@@ -130,6 +131,11 @@ sonium-client --discover --device "USB"
 ```
 
 The device value is a case-insensitive substring of the output device name.
+
+Use the Sync Monitor to inspect network jitter, buffering, and software playout
+error. To measure alignment between physical outputs, record them simultaneously
+on a calibrated capture setup. To switch to a Linux system clock or PTP after
+this check, follow [Clock migration](configuration.md#clock-migration).
 
 ## Stability note
 

@@ -1,4 +1,5 @@
 mod broadcaster;
+mod clock;
 mod control_server;
 mod encoder;
 mod metrics;
@@ -20,7 +21,10 @@ use tracing_subscriber::prelude::*;
 use tokio::time::Duration;
 
 use sonium_common::config::{ServerConfig, StreamSource};
-use sonium_control::{ws::Event, EventBus, PersistenceStore, ServerState, UserStore};
+use sonium_control::{
+    config_transition::ConfigTransition, ws::Event, EventBus, PersistenceStore, ServerState,
+    UserStore,
+};
 use sonium_transport::TransportMode;
 
 use broadcaster::{new_registry, register, BroadcasterRegistry};
@@ -89,7 +93,33 @@ fn read_initial_admin_password(mut reader: impl Read) -> anyhow::Result<String> 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let transition = if cli.check_config || cli.init_admin {
+        None
+    } else {
+        match ConfigTransition::pending(&cli.config) {
+            Ok(transition) => transition,
+            Err(error) => {
+                eprintln!("Could not read pending operating profile: {error:#}");
+                None
+            }
+        }
+    };
+    let result = run(cli, transition.as_ref()).await;
+    if let (Err(error), Some(transition)) = (&result, transition) {
+        match transition.rollback() {
+            Ok(true) => eprintln!(
+                "Operating profile startup failed; restored previous configuration. {error:#}"
+            ),
+            Ok(false) => {}
+            Err(rollback_error) => {
+                eprintln!("Operating profile startup rollback failed: {rollback_error:#}")
+            }
+        }
+    }
+    result
+}
 
+async fn run(cli: Cli, transition: Option<&ConfigTransition>) -> anyhow::Result<()> {
     let mut cfg = if cli.check_config {
         ServerConfig::from_file(&cli.config)
     } else {
@@ -215,6 +245,9 @@ async fn main() -> anyhow::Result<()> {
         saved_streams,
         cfg.server.max_known_clients,
     ));
+    clock::start(cfg.sync.clone(), state.clone(), shutdown.clone())
+        .await
+        .context("cannot start external synchronization")?;
     state.set_client_removal_hook(Arc::new(metrics::forget_client));
     state.set_stream_status_hook(Arc::new(metrics::update_stream_status));
     let registry = new_registry();
@@ -231,9 +264,58 @@ async fn main() -> anyhow::Result<()> {
         0
     };
 
-    // Initialise runtime config from the loaded config file.
-    state.set_transport_config(cfg.server.transport.mode, effective_udp_port);
+    // ── UDP socket for RTP/UDP media delivery (Phase 2) ──────────────────
+    let udp_socket: Option<Arc<UdpSocket>> = if effective_udp_port > 0 {
+        let udp_addr = SocketAddr::new(audio_bind, effective_udp_port);
+        match UdpSocket::bind(&udp_addr).await {
+            Ok(sock) => {
+                info!("RTP/UDP media socket bound to {udp_addr}");
+                Some(Arc::new(sock))
+            }
+            Err(error) if cfg.requires_strict_profile_transport() || transition.is_some() => {
+                return Err(error).with_context(|| {
+                    format!("cannot bind the profile UDP media socket on {udp_addr}")
+                });
+            }
+            Err(e) => {
+                warn!("Failed to bind UDP media socket on {udp_addr}: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (mode, bound_port) = if effective_udp_port > 0 && udp_socket.is_none() {
+        (TransportMode::Tcp, 0)
+    } else {
+        (cfg.server.transport.mode, effective_udp_port)
+    };
+    state.set_transport_config(mode, bound_port);
+    if cfg.profile.is_some() {
+        state.require_transport_restart();
+    }
     state.set_timezone(cfg.timezone.clone());
+
+    let addr = SocketAddr::new(audio_bind, cfg.server.stream_port);
+    let listener = TcpListener::bind(&addr)
+        .await
+        .with_context(|| format!("cannot bind to {addr}"))?;
+    info!("Listening for audio clients on {addr}");
+
+    let control_addr = SocketAddr::new(control_bind, cfg.server.control_port);
+    let control_listener = TcpListener::bind(control_addr).await;
+    if let Some(transition) = transition {
+        if let Err(error) = &control_listener {
+            anyhow::bail!("cannot bind the profile control listener at {control_addr}: {error}");
+        }
+        if transition.complete()? {
+            info!("Operating profile transition passed startup checks");
+        }
+    }
+    if let Some(profile) = &cfg.profile {
+        info!(profile = %profile.name, version = profile.version, %mode, "Operating profile started");
+    }
 
     // Restore persisted groups before any clients connect.
     state.restore_groups(saved_groups);
@@ -293,9 +375,7 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        state.expire_announcements(
-                            sonium_sync::time_provider::now_us() / 1_000,
-                        );
+                        state.expire_presentation_announcements();
                     }
                     _ = cancel.cancelled() => break,
                 }
@@ -308,11 +388,18 @@ async fn main() -> anyhow::Result<()> {
         let state = state.clone();
         let auth = auth.clone();
         let config_path = cli.config.clone();
-        let addr = SocketAddr::new(control_bind, cfg.server.control_port);
+        let running_profile = sonium_control::config_api::ProfileValues::from_config(&cfg);
         let cancel = shutdown.clone();
         tokio::spawn(async move {
+            let listener = match control_listener {
+                Ok(listener) => listener,
+                Err(error) => {
+                    warn!(%control_addr, %error, "Control listener unavailable");
+                    return;
+                }
+            };
             tokio::select! {
-                result = control_server::run(state, auth, config_path, None, addr) => {
+                result = control_server::run(state, auth, config_path, None, running_profile, listener) => {
                     if let Err(e) = result {
                         warn!("Control server error: {e}");
                     }
@@ -343,38 +430,15 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // ── UDP socket for RTP/UDP media delivery (Phase 2) ──────────────────
-    let udp_socket: Option<Arc<UdpSocket>> = if effective_udp_port > 0 {
-        let udp_addr = SocketAddr::new(audio_bind, effective_udp_port);
-        match UdpSocket::bind(&udp_addr).await {
-            Ok(sock) => {
-                info!("RTP/UDP media socket bound to {udp_addr}");
-                Some(Arc::new(sock))
-            }
-            Err(e) => {
-                warn!("Failed to bind UDP media socket on {udp_addr}: {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     // ── NACK router for ARQ transport (Phase 3) ────────────────────────
     let nack_router = nack_router::NackRouter::new();
     if let Some(ref sock) = udp_socket {
         let router_clone = nack_router.clone();
         let sock_clone = sock.clone();
-        let _nack_router_task = router_clone.spawn_recv_loop(sock_clone);
+        let _nack_router_task = router_clone.spawn_recv_loop(sock_clone, state.clone());
         info!("NACK router started for ARQ transport");
     }
 
-    // ── TCP listener for audio clients ────────────────────────────────────
-    let addr = SocketAddr::new(audio_bind, cfg.server.stream_port);
-    let listener = TcpListener::bind(&addr)
-        .await
-        .with_context(|| format!("cannot bind to {addr}"))?;
-    info!("Listening for audio clients on {addr}");
     let session_capacity = Arc::new(Semaphore::new(cfg.server.max_clients));
 
     // ── Accept loop with graceful shutdown ─────────────────────────────────
