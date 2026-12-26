@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -78,6 +78,8 @@ struct AudioState {
     playback: Option<PlaybackHandle>,
     latest_output_latency_us: Arc<AtomicI64>,
     duck_gain: DuckGain,
+    /// Health of the stream currently open; replaced on every re-open.
+    watch: Arc<StreamWatch>,
 }
 
 #[derive(Clone)]
@@ -142,6 +144,11 @@ impl PlaybackHandle {
         let mut inner = self.inner.lock().unwrap();
         inner.buffer.clear();
         inner.current = None;
+        inner.continuous = false;
+        inner.late_callbacks = 0;
+        if let Some(resampler) = &mut inner.resampler {
+            resampler.reset();
+        }
     }
 
     pub fn get_report(&self, now_server_us: i64) -> sonium_protocol::messages::HealthReport {
@@ -193,10 +200,22 @@ impl PlaybackHandle {
     }
 }
 
+/// Playback errors up to this size are corrected gradually, one frame at a
+/// time.  Anything larger is corrected with a single jump.
+const HARD_SYNC_US: i64 = 10_000;
+/// Consecutive late callbacks needed before audio that is playing is cut, so
+/// that one bad DAC timestamp cannot cause a jump.
+const HARD_SYNC_CALLBACKS: u8 = 3;
+/// Silence inserted at a jump; long enough for the 2 ms fade-out.
+const HARD_SYNC_GAP_US: i64 = 2_000;
+
 struct PlaybackTimeline {
     buffer: SyncBuffer,
     current: Option<PcmChunk>,
     fmt: SampleFormat,
+    /// The last frame written was audio, not silence.
+    continuous: bool,
+    late_callbacks: u8,
     /// Adaptive resampler for f32 output; initialised lazily on first f32 callback.
     resampler: Option<AdaptiveResampler>,
 }
@@ -207,8 +226,49 @@ impl PlaybackTimeline {
             buffer: SyncBuffer::new(fmt),
             current: None,
             fmt,
+            continuous: false,
+            late_callbacks: 0,
             resampler: None,
         }
+    }
+
+    /// Take the chunk to play at `frame_server_us`.
+    ///
+    /// While audio is playing, the next chunk may start slightly early: the
+    /// frame-level correction absorbs the difference without a gap.
+    fn next_chunk(&mut self, frame_server_us: i64) -> Option<PcmChunk> {
+        let early_us = if self.continuous { HARD_SYNC_US } else { 0 };
+        self.buffer.pop_due_within(frame_server_us, early_us)
+    }
+
+    /// Jump forward when playback is too far behind the server timeline.
+    ///
+    /// Returns how many frames of silence to emit first, or `None` when no
+    /// jump was needed.
+    fn hard_sync(&mut self, dac_server_us: i64, health: &HealthState) -> Option<usize> {
+        let head_us = self
+            .current
+            .as_ref()
+            .map(PcmChunk::current_playout_us)
+            .or_else(|| self.buffer.next_playout_us())?;
+        if dac_server_us - head_us <= HARD_SYNC_US {
+            self.late_callbacks = 0;
+            return None;
+        }
+        self.late_callbacks = self.late_callbacks.saturating_add(1);
+        if self.continuous && self.late_callbacks < HARD_SYNC_CALLBACKS {
+            return None;
+        }
+        self.late_callbacks = 0;
+        let gap_us = if self.continuous { HARD_SYNC_GAP_US } else { 0 };
+        self.continuous = false;
+        let skipped = self
+            .buffer
+            .skip_to(self.current.take(), dac_server_us + gap_us);
+        health
+            .drift_drop_count
+            .fetch_add(skipped as u64, Ordering::Relaxed);
+        Some(us_to_frames(gap_us, self.fmt.rate))
     }
 
     fn set_target_buffer_ms(&mut self, ms: i32) {
@@ -238,14 +298,18 @@ impl PlaybackTimeline {
         fade: &mut FadeState,
     ) {
         let channels = self.fmt.channels as usize;
-        let mut sample_pos = 0usize;
-        let mut produced_frames = 0usize;
+        let gap = self.hard_sync(dac_server_us, health).unwrap_or(0);
+        let mut produced_frames = gap.min(out.len() / channels);
+        let mut sample_pos = produced_frames * channels;
+        for sample in &mut out[..sample_pos] {
+            *sample = fade.drain();
+        }
 
         while sample_pos < out.len() {
             let frame_server_us = dac_server_us + frames_to_us(produced_frames, self.fmt.rate);
 
             if self.current.is_none() {
-                self.current = self.buffer.pop_due_exact(frame_server_us);
+                self.current = self.next_chunk(frame_server_us);
             }
 
             let Some(chunk) = self.current.as_mut() else {
@@ -272,6 +336,7 @@ impl PlaybackTimeline {
                 }
                 sample_pos += silence_samples;
                 produced_frames += silence_frames;
+                self.continuous = false;
                 continue;
             };
 
@@ -280,8 +345,8 @@ impl PlaybackTimeline {
             if age_us > 2000 && chunk.remaining_samples() > channels {
                 chunk.read_pos += channels;
                 health.drift_drop_count.fetch_add(1, Ordering::Relaxed);
-            } else if age_us < -2000 && chunk.read_pos >= channels {
-                let prev_pos = chunk.read_pos - channels;
+            } else if age_us < -2000 {
+                let prev_pos = chunk.read_pos.saturating_sub(channels);
                 for i in 0..channels {
                     if sample_pos < out.len() {
                         out[sample_pos] = fade.feed(chunk.samples[prev_pos + i]);
@@ -290,7 +355,6 @@ impl PlaybackTimeline {
                 }
                 produced_frames += 1;
                 health.drift_dup_count.fetch_add(1, Ordering::Relaxed);
-                continue;
             }
 
             let remaining_output_frames = (out.len() - sample_pos) / channels;
@@ -303,6 +367,7 @@ impl PlaybackTimeline {
             }
             chunk.read_pos += samples;
             produced_frames += frames;
+            self.continuous = true;
 
             if chunk.is_exhausted() {
                 self.current = None;
@@ -348,14 +413,18 @@ impl PlaybackTimeline {
         fade: &mut FadeStateF32,
     ) {
         let channels = self.fmt.channels as usize;
-        let mut sample_pos = 0usize;
-        let mut produced_frames = 0usize;
+        let gap = self.hard_sync(dac_server_us, health).unwrap_or(0);
+        let mut produced_frames = gap.min(out.len() / channels);
+        let mut sample_pos = produced_frames * channels;
+        for sample in &mut out[..sample_pos] {
+            *sample = fade.drain();
+        }
 
         while sample_pos < out.len() {
             let frame_server_us = dac_server_us + frames_to_us(produced_frames, self.fmt.rate);
 
             if self.current.is_none() {
-                self.current = self.buffer.pop_due_exact(frame_server_us);
+                self.current = self.next_chunk(frame_server_us);
             }
 
             let Some(chunk) = self.current.as_mut() else {
@@ -382,6 +451,7 @@ impl PlaybackTimeline {
                 }
                 sample_pos += silence_samples;
                 produced_frames += silence_frames;
+                self.continuous = false;
                 continue;
             };
 
@@ -390,8 +460,8 @@ impl PlaybackTimeline {
             if age_us > 2_000 && chunk.remaining_samples() > channels {
                 chunk.read_pos += channels;
                 health.drift_drop_count.fetch_add(1, Ordering::Relaxed);
-            } else if age_us < -2_000 && chunk.read_pos >= channels {
-                let prev_pos = chunk.read_pos - channels;
+            } else if age_us < -2_000 {
+                let prev_pos = chunk.read_pos.saturating_sub(channels);
                 for i in 0..channels {
                     if sample_pos < out.len() {
                         out[sample_pos] = fade.feed(chunk.samples[prev_pos + i] as f32 / 32768.0);
@@ -400,7 +470,6 @@ impl PlaybackTimeline {
                 }
                 produced_frames += 1;
                 health.drift_dup_count.fetch_add(1, Ordering::Relaxed);
-                continue;
             }
 
             let remaining_output_frames = (out.len() - sample_pos) / channels;
@@ -413,6 +482,7 @@ impl PlaybackTimeline {
             }
             chunk.read_pos += samples;
             produced_frames += frames;
+            self.continuous = true;
 
             if chunk.is_exhausted() {
                 self.current = None;
@@ -429,19 +499,31 @@ impl PlaybackTimeline {
         fade: &mut FadeStateF32,
     ) {
         let channels = self.fmt.channels as usize;
-        let mut sample_pos = 0usize;
-        let mut produced_frames = 0usize;
+        let mut resampler = self
+            .resampler
+            .take()
+            .unwrap_or_else(|| AdaptiveResampler::new(channels, self.fmt.rate));
 
-        if self.resampler.is_none() {
-            self.resampler = Some(AdaptiveResampler::new(channels, self.fmt.rate));
+        // Frames already inside the resampler reach the DAC before the next
+        // one read from the timeline, so every comparison accounts for them.
+        let mut produced_frames = 0;
+        let read_us = dac_server_us + resampler.staged_us();
+        if let Some(gap) = self.hard_sync(read_us, health) {
+            resampler.reset();
+            produced_frames = gap.min(out.len() / channels);
         }
-        let resampler = self.resampler.as_mut().unwrap();
+        let mut sample_pos = produced_frames * channels;
+        for sample in &mut out[..sample_pos] {
+            *sample = fade.drain();
+        }
 
-        // Update drift-correction ratio once per callback from buffer-depth feedback.
-        resampler.update_ratio(
-            self.buffer.buffer_depth_us(),
-            self.buffer.target_buffer_us(),
-        );
+        // Update the correction ratio once per callback from the phase error.
+        if let Some(chunk) = self.current.as_ref() {
+            resampler.update_ratio(
+                dac_server_us + resampler.staged_us() - chunk.current_playout_us(),
+                out.len() / channels,
+            );
+        }
 
         while sample_pos < out.len() {
             // 1. Drain the resampler output queue first.
@@ -455,10 +537,12 @@ impl PlaybackTimeline {
             }
 
             // 2. Need more input — resolve the current chunk.
-            let frame_server_us = dac_server_us + frames_to_us(produced_frames, self.fmt.rate);
+            let frame_server_us = dac_server_us
+                + frames_to_us(produced_frames, self.fmt.rate)
+                + resampler.staged_us();
 
             if self.current.is_none() {
-                self.current = self.buffer.pop_due_exact(frame_server_us);
+                self.current = self.next_chunk(frame_server_us);
             }
 
             let Some(chunk) = self.current.as_mut() else {
@@ -485,36 +569,22 @@ impl PlaybackTimeline {
                 }
                 sample_pos += silence_samples;
                 produced_frames += silence_frames;
+                self.continuous = false;
                 continue;
             };
 
-            // 3. Coarse drop/dup for >2 ms gross drift before feeding the resampler.
-            let age_us = frame_server_us - chunk.current_playout_us();
-            if age_us > 2_000 && chunk.remaining_samples() > channels {
-                chunk.read_pos += channels;
-                health.drift_drop_count.fetch_add(1, Ordering::Relaxed);
-                if chunk.is_exhausted() {
-                    self.current = None;
-                }
-                continue;
-            }
-            if age_us < -2_000 && chunk.read_pos >= channels {
-                let prev = chunk.read_pos - channels;
-                resampler.push_frame(&chunk.samples[prev..prev + channels]);
-                health.drift_dup_count.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-
-            // 4. Normal: feed one frame.
+            // 3. Feed one frame.  Small errors are left to the ratio.
             if chunk.remaining_samples() >= channels {
                 let start = chunk.read_pos;
                 resampler.push_frame(&chunk.samples[start..start + channels]);
                 chunk.read_pos += channels;
+                self.continuous = true;
             }
-            if chunk.is_exhausted() {
+            if chunk.remaining_samples() < channels {
                 self.current = None;
             }
         }
+        self.resampler = Some(resampler);
     }
 }
 
@@ -529,16 +599,15 @@ impl PlaybackTimeline {
 //     SincInterpolationType::Linear        (cheapest interpolation)
 //   At 48 kHz stereo this stays well under 1 ms CPU per 10 ms block.
 //
-// * Feedback signal: buffer_depth_us − target_buffer_us.
-//   Positive error (buffer too full) → ratio > 1 → consume input faster.
-//   Negative error (buffer too empty) → ratio < 1 → slow down.
+// * Feedback signal: phase error, i.e. DAC time minus the media timestamp of
+//   the next frame.  Late (> 0) → ratio < 1 → fewer output frames per input
+//   frame, so the media timeline is consumed faster.  Early → ratio > 1.
 //   Max correction: ±500 ppm.  Imperceptible below ~1000 ppm for music.
 //
-// * EMA smoothing (τ ≈ 200 callbacks ≈ 2 s at 10 ms/callback) prevents
-//   audible pitch wobble from short-term jitter spikes.
+// * Smoothing (τ = 2 s) prevents audible pitch wobble from short-term jitter.
 //
-// * Gross errors (> 2 ms) are handled by the caller with drop/dup before
-//   frames reach this resampler, so it only ever needs fine corrections.
+// * Gross errors are handled by the caller, which jumps on the timeline and
+//   resets this resampler.
 
 struct AdaptiveResampler {
     resampler: SincFixedIn<f32>,
@@ -553,6 +622,7 @@ struct AdaptiveResampler {
     channels: usize,
     /// Input frames per rubato call (10 ms worth)
     chunk_size: usize,
+    sample_rate: u32,
     /// EMA-smoothed resampling ratio
     rate_ema: f64,
 }
@@ -586,27 +656,41 @@ impl AdaptiveResampler {
             output_pending: VecDeque::with_capacity(chunk_size * channels * 4),
             channels,
             chunk_size,
+            sample_rate,
             rate_ema: 1.0,
         }
     }
 
-    /// Update the resampling ratio from buffer-depth feedback.
+    /// Update the resampling ratio from the phase error (positive = late).
     ///
-    /// Call once per audio callback, before pulling samples.
-    ///
-    /// * `depth_us`  — current SyncBuffer depth in microseconds.
-    /// * `target_us` — target buffer depth in microseconds.
-    fn update_ratio(&mut self, depth_us: i64, target_us: i64) {
-        let error_us = depth_us - target_us;
-        // Proportional controller: clamp to ±500 ppm.
-        // A 10 ms error at full correction converges in ~10 s — slow enough
-        // to be inaudible, fast enough to track typical LAN jitter.
-        let p = (error_us as f64 / 10_000.0).clamp(-0.005, 0.005);
-        let target_ratio = 1.0 + p;
-        // EMA τ ≈ 200 callbacks to avoid audible pitch wobble.
-        self.rate_ema = self.rate_ema * 0.995 + target_ratio * 0.005;
+    /// Call once per audio callback of `callback_frames`, before pulling samples.
+    fn update_ratio(&mut self, phase_error_us: i64, callback_frames: usize) {
+        const MAX_CORRECTION: f64 = 500e-6;
+        // Full correction from 5 ms of error.
+        let correction = -(phase_error_us as f64) / 10_000_000.0;
+        let target_ratio = 1.0 + correction.clamp(-MAX_CORRECTION, MAX_CORRECTION);
+        // τ = 2 s regardless of the callback size.
+        let elapsed_s = callback_frames as f64 / f64::from(self.sample_rate);
+        let alpha = 1.0 - (-elapsed_s / 2.0).exp();
+        self.rate_ema += alpha * (target_ratio - self.rate_ema);
         // `true` = gradual (ramp) transition to avoid discontinuities.
         let _ = self.resampler.set_resample_ratio(self.rate_ema, true);
+    }
+
+    /// Audio that has been read from the timeline but not yet played.
+    fn staged_us(&self) -> i64 {
+        let frames = self.input_filled
+            + self.output_pending.len() / self.channels
+            + self.resampler.output_delay();
+        frames_to_us(frames, self.sample_rate)
+    }
+
+    /// Forget all audio in flight; the timeline jumped.
+    fn reset(&mut self) {
+        self.input_filled = 0;
+        self.output_pending.clear();
+        self.resampler.reset();
+        self.rate_ema = 1.0;
     }
 
     /// Push one interleaved frame (`channels` i16 samples) into the resampler.
@@ -625,12 +709,12 @@ impl AdaptiveResampler {
         self.input_filled += 1;
         if self.input_filled == self.chunk_size {
             self.input_filled = 0;
-            if self
-                .resampler
-                .process_into_buffer(&self.input_bufs, &mut self.output_bufs, None)
-                .is_ok()
+            // `output_bufs` is allocated for the worst case: only the first
+            // `produced` frames are valid.
+            if let Ok((_, produced)) =
+                self.resampler
+                    .process_into_buffer(&self.input_bufs, &mut self.output_bufs, None)
             {
-                let produced = self.output_bufs[0].len();
                 for f in 0..produced {
                     for c in 0..self.channels {
                         self.output_pending.push_back(self.output_bufs[c][f]);
@@ -674,6 +758,7 @@ impl Player {
             playback: playback.clone(),
             latest_output_latency_us: latest_output_latency_us.clone(),
             duck_gain,
+            watch: Arc::default(),
         };
         thread::Builder::new()
             .name("sonium-audio".into())
@@ -770,6 +855,64 @@ impl Player {
     }
 }
 
+/// How often the audio thread checks that its output stream still works.
+const STREAM_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// Errors logged in a row before the rest are silenced and slowed down.
+const LOGGED_STREAM_ERRORS: u32 = 3;
+
+/// Detects an output stream that has stopped working.
+///
+/// Not every backend reports `DeviceNotAvailable`: ALSA keeps repeating a
+/// generic error, others report one and end their thread.  Both look the same
+/// from here, errors with no audio callback after them.
+#[derive(Default)]
+struct StreamWatch {
+    disconnected: AtomicBool,
+    errors_since_data: AtomicU32,
+    failed_checks: AtomicU32,
+}
+
+impl StreamWatch {
+    fn on_data(&self) {
+        self.errors_since_data.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns the number of errors since the last audio callback.
+    fn on_error(&self, err: &cpal::StreamError) -> u32 {
+        if matches!(err, cpal::StreamError::DeviceNotAvailable) {
+            self.disconnected.store(true, Ordering::Relaxed);
+        }
+        self.errors_since_data
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
+    /// Called every [`STREAM_CHECK_INTERVAL`].
+    fn is_lost(&self) -> bool {
+        if self.disconnected.load(Ordering::Relaxed) {
+            return true;
+        }
+        if self.errors_since_data.load(Ordering::Relaxed) == 0 {
+            self.failed_checks.store(0, Ordering::Relaxed);
+            return false;
+        }
+        self.failed_checks.fetch_add(1, Ordering::Relaxed) >= 1
+    }
+}
+
+fn on_stream_error(err: cpal::StreamError, health: &HealthState, watch: &StreamWatch) {
+    health
+        .audio_callback_xrun_count
+        .fetch_add(1, Ordering::Relaxed);
+    if watch.on_error(&err) <= LOGGED_STREAM_ERRORS {
+        warn!("CPAL stream error: {err}");
+    } else {
+        // A dead ALSA device fails every poll immediately.  Do not let the
+        // backend thread spin until the stream is closed.
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn audio_thread(
     audio_state: AudioState,
     fmt: SampleFormat,
@@ -785,8 +928,15 @@ fn audio_thread(
         info!("Audio thread priority elevated to Max");
     }
 
+    // Once the requested device has been found, recovery waits for that same
+    // device instead of moving the audio to whatever is the default.
+    let mut audio_state = audio_state;
+    let require_match = device_name
+        .as_deref()
+        .is_some_and(|name| find_device(&cpal::default_host(), name).is_some());
+
     // ── Initial open ──────────────────────────────────────────────────────
-    let stream = match try_open_stream(audio_state.clone(), fmt, device_name.as_deref()) {
+    let stream = match try_open_stream(audio_state.clone(), fmt, device_name.as_deref(), false) {
         Ok(s) => {
             let _ = init_tx.send(Ok(()));
             s
@@ -799,50 +949,57 @@ fn audio_thread(
 
     // ── Main loop: park + hotplug recovery ────────────────────────────────
     //
-    // We hold `stream` alive.  If the Player is dropped, park_rx.recv()
-    // returns Err and we exit.  If we detect the stream died (device
-    // disconnected), we enter a retry loop.
-    //
-    // We use recv_timeout to periodically check for device errors and
-    // attempt recovery.
+    // We hold the stream alive until the Player is dropped, which disconnects
+    // `park_rx`.  If the stream dies (device disconnected) we close it and
+    // retry with backoff until the device is back.
     let mut current_stream = Some(stream);
     let mut backoff = Duration::from_millis(100);
     let max_backoff = Duration::from_secs(5);
 
     loop {
-        match park_rx.recv_timeout(Duration::from_secs(1)) {
+        let wait = if current_stream.is_some() {
+            STREAM_CHECK_INTERVAL
+        } else {
+            backoff
+        };
+        match park_rx.recv_timeout(wait) {
             // Player dropped — exit
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 info!("Audio thread: Player dropped — exiting");
                 break;
             }
-            // Timeout — check health or attempt recovery
+            Err(mpsc::RecvTimeoutError::Timeout) if current_stream.is_some() => {
+                if audio_state.watch.is_lost() {
+                    warn!("Audio device lost — waiting for it to come back");
+                    current_stream = None;
+                    backoff = Duration::from_millis(100);
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if current_stream.is_none() {
-                    // Device was lost — attempt to re-open
-                    match try_open_stream(audio_state.clone(), fmt, device_name.as_deref()) {
-                        Ok(s) => {
-                            info!("Audio device recovered — stream re-opened");
-                            current_stream = Some(s);
-                            backoff = Duration::from_millis(100);
+                audio_state.watch = Arc::default();
+                match try_open_stream(
+                    audio_state.clone(),
+                    fmt,
+                    device_name.as_deref(),
+                    require_match,
+                ) {
+                    Ok(s) => {
+                        info!("Audio device recovered — stream re-opened");
+                        current_stream = Some(s);
 
-                            // Flush stale samples that accumulated during downtime
-                            if let Ok(mut r) = audio_state.ring.lock() {
-                                let stale = r.len();
-                                r.clear();
-                                if stale > 0 {
-                                    info!(flushed = stale, "Cleared stale samples after recovery");
-                                }
-                            }
-                            if let Some(playback) = audio_state.playback.as_ref() {
-                                playback.clear();
+                        // Flush stale samples that accumulated during downtime.
+                        // Timestamped playback skips them by itself.
+                        if let Ok(mut r) = audio_state.ring.lock() {
+                            let stale = r.len();
+                            r.clear();
+                            if stale > 0 {
+                                info!(flushed = stale, "Cleared stale samples after recovery");
                             }
                         }
-                        Err(e) => {
-                            debug!(backoff_ms = backoff.as_millis(), "Device retry failed: {e}");
-                            thread::sleep(backoff);
-                            backoff = (backoff * 2).min(max_backoff);
-                        }
+                    }
+                    Err(e) => {
+                        debug!(backoff_ms = backoff.as_millis(), "Device retry failed: {e}");
+                        backoff = (backoff * 2).min(max_backoff);
                     }
                 }
             }
@@ -852,20 +1009,30 @@ fn audio_thread(
     }
 }
 
+/// First output device whose name contains `name`, ignoring case.
+fn find_device(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    let needle = name.to_lowercase();
+    host.output_devices().ok()?.find(|dev| {
+        dev.name()
+            .is_ok_and(|dev_name| dev_name.to_lowercase().contains(&needle))
+    })
+}
+
 /// Select an output device by name (case-insensitive substring match).
-/// Falls back to the default device if no match is found or no name is given.
-fn select_device(host: &cpal::Host, requested: Option<&str>) -> Result<cpal::Device, String> {
+/// Falls back to the default device if no name is given, or if no device
+/// matches and `require_match` is false.
+fn select_device(
+    host: &cpal::Host,
+    requested: Option<&str>,
+    require_match: bool,
+) -> Result<cpal::Device, String> {
     if let Some(name) = requested {
-        let needle = name.to_lowercase();
-        if let Ok(devices) = host.output_devices() {
-            for dev in devices {
-                if let Ok(dev_name) = dev.name() {
-                    if dev_name.to_lowercase().contains(&needle) {
-                        info!(device = %dev_name, requested = %name, "Matched audio device");
-                        return Ok(dev);
-                    }
-                }
-            }
+        if let Some(dev) = find_device(host, name) {
+            info!(device = %dev.name().unwrap_or_default(), requested = %name, "Matched audio device");
+            return Ok(dev);
+        }
+        if require_match {
+            return Err(format!("device \"{name}\" is not connected"));
         }
         warn!(requested = %name, "No device matched — falling back to default");
     }
@@ -878,9 +1045,10 @@ fn try_open_stream(
     audio_state: AudioState,
     fmt: SampleFormat,
     device_name: Option<&str>,
+    require_match: bool,
 ) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
-    let device = select_device(&host, device_name)?;
+    let device = select_device(&host, device_name, require_match)?;
 
     info!(device = %device.name().unwrap_or_default(), "Audio device selected");
 
@@ -943,6 +1111,8 @@ fn build_stream_for_format(
             let mut timing = CallbackTiming::new(config.channels, config.sample_rate.0);
             let data_health = audio_state.health.clone();
             let err_health = audio_state.health.clone();
+            let data_watch = audio_state.watch.clone();
+            let err_watch = audio_state.watch.clone();
             let ring = audio_state.ring.clone();
             let playback = audio_state.playback.clone();
             let latest_output_latency_us = audio_state.latest_output_latency_us.clone();
@@ -950,6 +1120,7 @@ fn build_stream_for_format(
             device.build_output_stream(
                 config,
                 move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                    data_watch.on_data();
                     let started = timing.observe(data.len(), &data_health);
                     let _dur_guard = CallbackDurationGuard::new(&data_health, started);
                     if let Some(latency_us) = output_latency_us(info) {
@@ -979,12 +1150,7 @@ fn build_stream_for_format(
                     }
                     apply_duck_i16(data, duck_gain.load());
                 },
-                move |err| {
-                    err_health
-                        .audio_callback_xrun_count
-                        .fetch_add(1, Ordering::Relaxed);
-                    warn!("CPAL stream error: {err}");
-                },
+                move |err| on_stream_error(err, &err_health, &err_watch),
                 None,
             )
         }
@@ -993,6 +1159,8 @@ fn build_stream_for_format(
             let mut timing = CallbackTiming::new(config.channels, config.sample_rate.0);
             let data_health = audio_state.health.clone();
             let err_health = audio_state.health.clone();
+            let data_watch = audio_state.watch.clone();
+            let err_watch = audio_state.watch.clone();
             let ring = audio_state.ring.clone();
             let playback = audio_state.playback.clone();
             let latest_output_latency_us = audio_state.latest_output_latency_us.clone();
@@ -1001,6 +1169,7 @@ fn build_stream_for_format(
             device.build_output_stream(
                 config,
                 move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                    data_watch.on_data();
                     let started = timing.observe(data.len(), &data_health);
                     let _dur_guard = CallbackDurationGuard::new(&data_health, started);
                     if let Some(latency_us) = output_latency_us(info) {
@@ -1037,12 +1206,7 @@ fn build_stream_for_format(
                         *sample = (s16 as i32 + 32768) as u16;
                     }
                 },
-                move |err| {
-                    err_health
-                        .audio_callback_xrun_count
-                        .fetch_add(1, Ordering::Relaxed);
-                    warn!("CPAL stream error: {err}");
-                },
+                move |err| on_stream_error(err, &err_health, &err_watch),
                 None,
             )
         }
@@ -1051,6 +1215,8 @@ fn build_stream_for_format(
             let mut timing = CallbackTiming::new(config.channels, config.sample_rate.0);
             let data_health = audio_state.health.clone();
             let err_health = audio_state.health.clone();
+            let data_watch = audio_state.watch.clone();
+            let err_watch = audio_state.watch.clone();
             let ring = audio_state.ring.clone();
             let playback = audio_state.playback.clone();
             let latest_output_latency_us = audio_state.latest_output_latency_us.clone();
@@ -1058,6 +1224,7 @@ fn build_stream_for_format(
             device.build_output_stream(
                 config,
                 move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    data_watch.on_data();
                     let started = timing.observe(data.len(), &data_health);
                     let _dur_guard = CallbackDurationGuard::new(&data_health, started);
                     if let Some(latency_us) = output_latency_us(info) {
@@ -1087,12 +1254,7 @@ fn build_stream_for_format(
                     }
                     apply_duck_f32(data, duck_gain.load());
                 },
-                move |err| {
-                    err_health
-                        .audio_callback_xrun_count
-                        .fetch_add(1, Ordering::Relaxed);
-                    warn!("CPAL stream error: {err}");
-                },
+                move |err| on_stream_error(err, &err_health, &err_watch),
                 None,
             )
         }
@@ -1461,5 +1623,246 @@ mod tests {
         assert_eq!(out[0..3], [0, 0, 0]);
         assert_ne!(out[3..6], [0, 0, 0]);
         assert!(timeline.current.is_none());
+    }
+}
+
+/// Virtual-clock simulations of the DAC callback against a server timeline.
+#[cfg(test)]
+mod drift_simulation {
+    use super::*;
+
+    const RATE: u32 = 48_000;
+    const FRAMES: usize = 480; // 10 ms callbacks and chunks
+
+    struct Sim {
+        ppm: f64,
+        jitter_us: i64,
+        buffer_ms: i32,
+        /// (callback, µs): the client falls this far behind at that callback.
+        jump: Option<(usize, i64)>,
+        use_f32: bool,
+    }
+
+    impl Default for Sim {
+        fn default() -> Self {
+            Self {
+                ppm: 0.0,
+                jitter_us: 0,
+                buffer_ms: 200,
+                jump: None,
+                use_f32: true,
+            }
+        }
+    }
+
+    struct Outcome {
+        /// Left channel, normalised.
+        out: Vec<f32>,
+        /// Head of the media timeline minus DAC time at the end of each callback.
+        phase_us: Vec<i64>,
+    }
+
+    impl Sim {
+        fn run(&self, secs: usize, signal: impl Fn(usize) -> i16) -> Outcome {
+            let fmt = SampleFormat::new(RATE, 16, 2);
+            let mut t = PlaybackTimeline::new(fmt);
+            t.set_target_buffer_ms(self.buffer_ms);
+            let health = HealthState::default();
+            let mut fade_f32 = FadeStateF32::new(192);
+            let mut fade_i16 = FadeState::new(192);
+            let ahead = self.buffer_ms as usize / 10;
+            let (mut next, mut seed) = (0usize, 12_345u64);
+            let mut outcome = Outcome {
+                out: vec![],
+                phase_us: vec![],
+            };
+            for cb in 0..secs * 100 {
+                let mut dac = (cb as f64 * 10_000.0 * (1.0 + self.ppm / 1e6)) as i64;
+                if let Some((at, us)) = self.jump {
+                    dac += if cb >= at { us } else { 0 };
+                }
+                while (next as i64) * 10_000 < dac + ahead as i64 * 10_000 {
+                    let pcm = (0..FRAMES)
+                        .flat_map(|f| [signal(next * FRAMES + f); 2])
+                        .collect();
+                    t.buffer
+                        .push(PcmChunk::new(next as i64 * 10_000, pcm, fmt), dac);
+                    next += 1;
+                }
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let jitter = match self.jitter_us {
+                    0 => 0,
+                    j => (seed >> 33) as i64 % (2 * j) - j,
+                };
+                if self.use_f32 {
+                    let mut out = vec![0f32; FRAMES * 2];
+                    t.fill_f32(&mut out, dac + jitter, &health, &mut fade_f32);
+                    outcome.out.extend(out.iter().step_by(2));
+                } else {
+                    let mut out = vec![0i16; FRAMES * 2];
+                    t.fill_i16(&mut out, dac + jitter, &health, &mut fade_i16);
+                    outcome
+                        .out
+                        .extend(out.iter().step_by(2).map(|s| *s as f32 / 32768.0));
+                }
+                let head = t
+                    .current
+                    .as_ref()
+                    .map(|c| c.current_playout_us())
+                    .or_else(|| t.buffer.next_playout_us());
+                outcome
+                    .phase_us
+                    .push(head.map_or(0, |h| h - (dac + 10_000)));
+            }
+            outcome
+        }
+    }
+
+    /// Times a constant 0.305 signal falls under 0.2 after start-up.
+    fn dropouts(out: &[f32]) -> usize {
+        out[RATE as usize / 5..]
+            .windows(2)
+            .filter(|w| w[0] >= 0.2 && w[1] < 0.2)
+            .count()
+    }
+
+    #[test]
+    fn dac_clock_drift_causes_no_dropouts_f32() {
+        check_drift(true);
+    }
+
+    #[test]
+    fn dac_clock_drift_causes_no_dropouts_i16() {
+        check_drift(false);
+    }
+
+    fn check_drift(use_f32: bool) {
+        for (jitter_us, ppm) in [
+            (0, -20.0),
+            (0, -50.0),
+            (0, 50.0),
+            (500, -50.0),
+            (1_000, -50.0),
+            (1_000, 50.0),
+        ] {
+            let sim = Sim {
+                ppm,
+                jitter_us,
+                use_f32,
+                ..Sim::default()
+            };
+            let result = sim.run(60, |_| 10_000);
+            assert_eq!(
+                dropouts(&result.out),
+                0,
+                "f32={use_f32} jitter={jitter_us} ppm={ppm}"
+            );
+            let worst = result.phase_us.iter().map(|p| p.abs()).max().unwrap();
+            assert!(
+                worst < 4_000,
+                "f32={use_f32} jitter={jitter_us} ppm={ppm}: {worst} us out of sync"
+            );
+        }
+    }
+
+    #[test]
+    fn falling_behind_is_corrected_at_once() {
+        for use_f32 in [true, false] {
+            let sim = Sim {
+                jump: Some((500, 150_000)),
+                use_f32,
+                ..Sim::default()
+            };
+            let result = sim.run(10, |_| 10_000);
+            let after = result.phase_us[510..].iter().map(|p| p.abs()).max();
+            assert!(
+                after.unwrap() < 4_000,
+                "f32={use_f32}: still {after:?} us off 100 ms after the jump"
+            );
+            assert!(dropouts(&result.out) <= 1, "one faded cut at most");
+        }
+    }
+
+    #[test]
+    fn low_latency_mode_plays_the_signal_unaltered() {
+        let sim = Sim {
+            buffer_ms: 40,
+            ..Sim::default()
+        };
+        let tone = |f: usize| {
+            ((f as f64 * 1_000.0 * std::f64::consts::TAU / RATE as f64).sin() * 10_000.0) as i16
+        };
+        let result = sim.run(10, tone);
+        let settled = &result.out[RATE as usize..];
+        let cycles = settled
+            .windows(2)
+            .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+            .count();
+        assert!(
+            (8_990..=9_010).contains(&cycles),
+            "1 kHz for 9 s should give ~9000 cycles, got {cycles}"
+        );
+        // A clean 1 kHz tone at this level never moves more than 0.04 per frame.
+        let step = settled
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.05, "discontinuity of {step}");
+    }
+
+    #[test]
+    fn low_latency_mode_follows_dac_drift() {
+        for ppm in [-300.0, 300.0] {
+            let sim = Sim {
+                buffer_ms: 40,
+                ppm,
+                ..Sim::default()
+            };
+            // Uncorrected, 20 s at 300 ppm would drift 6 ms.
+            let result = sim.run(20, |_| 10_000);
+            assert_eq!(dropouts(&result.out), 0, "ppm={ppm}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod stream_watch_tests {
+    use super::*;
+
+    fn backend_error() -> cpal::StreamError {
+        cpal::BackendSpecificError {
+            description: "`alsa::poll()` returned POLLERR".into(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_disconnected_device_is_lost_at_once() {
+        let watch = StreamWatch::default();
+        assert!(!watch.is_lost());
+        watch.on_error(&cpal::StreamError::DeviceNotAvailable);
+        assert!(watch.is_lost());
+    }
+
+    #[test]
+    fn errors_without_any_audio_in_between_mean_the_stream_is_dead() {
+        let watch = StreamWatch::default();
+        watch.on_data();
+        watch.on_error(&backend_error());
+        assert!(!watch.is_lost(), "one check is not enough");
+        assert!(watch.is_lost());
+    }
+
+    #[test]
+    fn an_xrun_the_backend_recovers_from_is_not_a_loss() {
+        let watch = StreamWatch::default();
+        for _ in 0..10 {
+            watch.on_error(&backend_error());
+            assert!(!watch.is_lost());
+            watch.on_data();
+            assert!(!watch.is_lost());
+        }
     }
 }
