@@ -173,6 +173,11 @@ cooldown_ms   = 8000
 - **Steps down** during sustained stability
 - Respects `min_ms`/`max_ms` bounds
 
+> **Do not enable this for rooms that must play in sync.** Each client gets its
+> own buffer, and the buffer decides when audio is played, so clients in the same
+> group drift apart by the difference. Use a fixed `buffer_ms` large enough for
+> the slowest client instead. The server logs a warning when it is enabled.
+
 ### External Process and Radio Streams
 
 `pipe://` starts an external process and reads raw PCM from its stdout. This is
@@ -194,8 +199,9 @@ silence_on_idle = true
 If the process output closes, Sonium restarts the external source with backoff.
 For ordinary file and FIFO paths, Sonium reports `recovering` with retry context
 and reopens after producer disconnects, path recreation, or file replacement.
-The Recovering state is only for ordinary file/FIFO sources after a recoverable
-open/read/EOF condition. `error` is reserved for terminal source failures such
+A `tcp://` source that connects to a sender does the same when the sender is not
+up yet or goes away. The Recovering state is for `tcp://` senders and
+ordinary file/FIFO sources after a recoverable open/read/EOF condition. `error` is reserved for terminal source failures such
 as an empty path, permission denial, a directory, unsupported path type, or a
 symlink loop; it does not mean a `pipe://` child simply closed.
 

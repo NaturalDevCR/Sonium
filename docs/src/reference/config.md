@@ -56,7 +56,8 @@ output_prefill_ms = 0
 [server.auto_buffer]
 
 # Experimental. When enabled, the server watches client health reports and
-# nudges buffers up/down within these limits.
+# nudges buffers up/down within these limits. Buffers are per client, so clients
+# in one group stop playing in sync: keep it off for multi-room playback.
 enabled = false
 min_ms = 20
 max_ms = 3000
@@ -95,7 +96,7 @@ display_name = "Main room"
 #   "-"              — stdin (raw PCM)
 #   "/path/to/fifo"  — named FIFO or file (raw PCM)
 #   "pipe:///usr/bin/ffmpeg?-i&song.mp3&-f&s16le&-"  — external process
-#   "tcp://127.0.0.1:4953"                           — connect to TCP PCM source
+#   "tcp://127.0.0.1:4953"                           — connect to TCP PCM source, with retries
 #   "tcp-listen://0.0.0.0:4953"                      — listen for TCP PCM senders
 #   "tcp://0.0.0.0:4953?mode=server"                 — Snapcast-style listener
 source = "-"

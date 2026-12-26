@@ -42,8 +42,9 @@ music source -> sonium-server -> LAN -> sonium-client -> speaker
   processes, ffmpeg-style radio sources, virtual AirPlay/Spotify templates in
   the UI, and meta streams.
 - **External stream recovery**: `pipe://` sources restart with backoff if their
-  stdout closes; file and FIFO inputs reopen after producer disconnects or
-  replacement; ffmpeg stderr is captured for diagnostics.
+  stdout closes; `tcp://` sources reconnect; file and FIFO inputs reopen after
+  producer disconnects or replacement; ffmpeg stderr is captured for
+  diagnostics.
 - **System/admin tooling**: dependency checks, raw TOML editing, log viewer with
   time filters, and restart requests when systemd permissions are installed.
 - **Multi-room sync foundation**: GroupSync, server-computed group offsets,
@@ -238,7 +239,8 @@ changes between releases.
   project still needs measured multi-device validation before claiming
   Sonos-class reliability. Chrony/NTP is recommended for tighter clocks; PTP and
   hardware timestamping remain future work.
-- **Source supervision:** file/FIFO inputs reopen after producer restarts and
+- **Source supervision:** file/FIFO inputs reopen after producer restarts,
+  `tcp://` sources reconnect, and both
   expose `recovering` retry state; terminal configuration or permission errors
   expose `error`. `pipe://` recovery and ffmpeg stderr capture also exist, but
   operator-facing source health and guided remediation are still maturing.

@@ -387,6 +387,9 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot bind to {addr}"))?;
     info!("Listening for audio clients on {addr}");
+    if cfg.server.auto_buffer.enabled {
+        warn!("server.auto_buffer gives each client its own buffer: clients in the same group will not play in sync");
+    }
     let session_capacity = Arc::new(Semaphore::new(cfg.server.max_clients));
 
     // ── Accept loop with graceful shutdown ─────────────────────────────────
@@ -395,8 +398,7 @@ async fn main() -> anyhow::Result<()> {
 
     loop {
         tokio::select! {
-            accept = listener.accept() => {
-                let (stream, peer) = accept?;
+            (stream, peer) = streamreader::accept_retrying("audio client", || listener.accept()) => {
                 let permit = match session::ClientSessionPermit::try_acquire(session_capacity.clone()) {
                     Ok(permit) => permit,
                     Err(error) => {

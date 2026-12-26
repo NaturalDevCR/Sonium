@@ -30,7 +30,7 @@ use sonium_protocol::{
 };
 
 use crate::broadcaster::{self, AudioFrame, Broadcaster, BroadcasterRegistry};
-use crate::streamreader::Pacer;
+use crate::streamreader::{drain_tail, Pacer};
 
 /// Give up if the URL produces no audio at all for this long.
 const FIRST_AUDIO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -288,7 +288,7 @@ async fn open_audio(
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("ffmpeg has no stdout"))?;
-    let mut stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(drain_tail(child.stderr.take(), 4096));
 
     let (tx, mut rx) = mpsc::channel::<Vec<i16>>(64);
     tokio::spawn(async move {
@@ -310,8 +310,10 @@ async fn open_audio(
                 carry = bytes.pop();
             }
             let pcm: Vec<i16> = bytes
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
                 .collect();
             if tx.send(pcm).await.is_err() {
                 break; // mixer finished or stopped
@@ -322,10 +324,7 @@ async fn open_audio(
     match tokio::time::timeout(FIRST_AUDIO_TIMEOUT, rx.recv()).await {
         Ok(Some(first)) => Ok((first, rx)),
         Ok(None) => {
-            let mut msg = Vec::new();
-            if let Some(ref mut e) = stderr {
-                let _ = AsyncReadExt::take(e, 4096).read_to_end(&mut msg).await;
-            }
+            let msg = stderr_task.await.unwrap_or_default();
             let msg = String::from_utf8_lossy(&msg);
             anyhow::bail!("no audio decoded: {}", msg.trim())
         }

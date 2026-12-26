@@ -960,53 +960,30 @@ async fn session_loop(
                             break Err(anyhow::anyhow!("announcement control queue saturated"));
                         }
                         group_id = new_gid.clone();
-                        // Look up the stream for the new group (or an active media override).
-                        if let Some(new_sid) = state.client_stream_id(client_id) {
-                            if let Err(error) = switch_stream(
-                                &ctrl_tx, &registry,
-                                &mut audio_rx, &mut stream_id, &mut bc,
-                                &new_sid,
-                            ) {
-                                break Err(error);
-                            }
-                            current_buffer_ms =
-                                bc.as_ref().map(|x| x.buffer_ms).unwrap_or(cfg.server.audio.buffer_ms);
+                        // Follow the new group's stream (or an active media override).
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                            break Err(error);
                         }
                     }
 
-                    Ok(Event::GroupStreamChanged { group_id: gid, stream_id: new_sid })
+                    Ok(Event::GroupStreamChanged { group_id: gid, .. })
                         if gid == group_id =>
                     {
                         // An active media override keeps priority over the group stream.
-                        let new_sid = state.client_stream_id(client_id).unwrap_or(new_sid);
-                        if let Err(error) = switch_stream(
-                            &ctrl_tx, &registry,
-                            &mut audio_rx, &mut stream_id, &mut bc,
-                            &new_sid,
-                        ) {
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
                             break Err(error);
                         }
-                        current_buffer_ms =
-                            bc.as_ref().map(|x| x.buffer_ms).unwrap_or(cfg.server.audio.buffer_ms);
                     }
 
                     Ok(Event::StreamRestarted { stream_id: sid })
                         if sid == stream_id =>
                     {
-                        // The stream we are listening to was restarted (e.g. config reload).
-                        // Force a re-subscription. We trick switch_stream by temporarily
-                        // clearing our current stream_id.
-                        let current_sid = stream_id.clone();
+                        // The stream we are listening to was restarted (e.g. config
+                        // reload). Forget it, so that switching subscribes again.
                         stream_id.clear();
-                        if let Err(error) = switch_stream(
-                            &ctrl_tx, &registry,
-                            &mut audio_rx, &mut stream_id, &mut bc,
-                            &current_sid,
-                        ) {
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
                             break Err(error);
                         }
-                        current_buffer_ms =
-                            bc.as_ref().map(|x| x.buffer_ms).unwrap_or(cfg.server.audio.buffer_ms);
                     }
 
                     Ok(Event::StreamRemoved { stream_id: sid })
@@ -1110,8 +1087,9 @@ async fn session_loop(
     result
 }
 
-/// Move the session to the client's effective stream after a media
-/// override started or ended, and push the (possibly temporary) volume.
+/// Move the session to the client's effective stream after its group, the
+/// group's stream or a media override changed, and push the settings that go
+/// with it: buffer, EQ and the (possibly temporary) volume.
 #[allow(clippy::too_many_arguments)]
 fn media_switch(
     state: &Arc<ServerState>,
@@ -1137,7 +1115,9 @@ fn media_switch(
     let back_from_duck = shadow.as_ref().is_some_and(|(sid, _)| *sid == target);
     let target_bc = lookup(registry, &target);
 
-    if into_duck && target_bc.is_some() {
+    if target == *stream_id {
+        // Already there; only the settings may have changed.
+    } else if into_duck && target_bc.is_some() {
         // Ducked announcement: same codec and timeline as the music stream, so
         // no CodecHeader (the client keeps its decoder and buffer). Keep the
         // music receiver buffering to switch back without a gap.
@@ -1987,6 +1967,111 @@ mod tests {
             ClientSessionPermit::try_acquire(capacity).is_ok(),
             "dropping a session permit must release capacity for the next client"
         );
+    }
+
+    /// Moving a client to another stream must tell it the new buffer, or it
+    /// plays out of sync with clients that joined that stream directly.
+    #[tokio::test]
+    async fn stream_change_sends_settings_and_forwards_older_timestamps() {
+        use sonium_protocol::messages::WireChunk;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_stream, peer) = listener.accept().await.unwrap();
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        state
+            .try_client_connected("kitchen", "h", "Sonium", "linux", "x", peer, 4)
+            .unwrap();
+        let group = state.get_client("kitchen").unwrap().group_id;
+        let registry = crate::broadcaster::new_registry();
+        let music = Arc::new(crate::broadcaster::Broadcaster::new("music", 1_000));
+        let radio = Arc::new(crate::broadcaster::Broadcaster::new("radio", 200));
+        for bc in [&music, &radio] {
+            state.register_stream(
+                &bc.stream_id,
+                None,
+                "pcm",
+                "48000:16:2",
+                "test",
+                bc.buffer_ms,
+                true,
+                20,
+                false,
+                None,
+                false,
+            );
+            crate::broadcaster::register(&registry, bc.clone());
+        }
+        assert!(state.set_group_stream(&group, "music"));
+        let registry_for_restart = registry.clone();
+        let (reader, writer) = server_stream.into_split();
+        let session = tokio::spawn(session_loop(
+            reader,
+            writer,
+            peer,
+            SessionLoopContext {
+                registry,
+                cfg: ServerConfig::default(),
+                state: state.clone(),
+                client_id: "kitchen".into(),
+                session_generation: 1,
+                udp_socket: None,
+                hello_udp_port: 0,
+                nack_router: crate::nack_router::NackRouter::new(),
+            },
+        ));
+        async fn next(client: &mut TcpStream) -> Message {
+            timeout(Duration::from_secs(2), read_message(client))
+                .await
+                .expect("the server sent nothing")
+                .unwrap()
+        }
+        let chunk = |ts_us: i64| {
+            bytes::Bytes::from(
+                Message::WireChunk(WireChunk::new(Timestamp::from_micros(ts_us), vec![0; 4]))
+                    .encode(),
+            )
+        };
+
+        let Message::ServerSettings(settings) = next(&mut client).await else {
+            panic!("expected initial settings");
+        };
+        assert_eq!(settings.buffer_ms, 1_000);
+        // Initial settings are queued just before the subscription is made.
+        while music.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        music.publish(chunk(5_000_000));
+        assert!(matches!(next(&mut client).await, Message::WireChunk(_)));
+
+        assert!(state.set_group_stream(&group, "radio"));
+        let Message::ServerSettings(settings) = next(&mut client).await else {
+            panic!("expected settings for the new stream");
+        };
+        assert_eq!(settings.buffer_ms, 200);
+
+        // The new stream's timeline may sit slightly behind the old one.
+        radio.publish(chunk(4_900_000));
+        assert!(matches!(next(&mut client).await, Message::WireChunk(_)));
+
+        // A restarted stream may also come back with another buffer.
+        let radio = Arc::new(crate::broadcaster::Broadcaster::new("radio", 400));
+        crate::broadcaster::register(&registry_for_restart, radio);
+        state.events().emit(Event::StreamRestarted {
+            stream_id: "radio".into(),
+        });
+        let Message::ServerSettings(settings) = next(&mut client).await else {
+            panic!("expected settings after the restart");
+        };
+        assert_eq!(settings.buffer_ms, 400);
+        session.abort();
     }
 
     #[tokio::test]

@@ -9,7 +9,6 @@
 use bytes::Bytes;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
@@ -27,7 +26,7 @@ use sonium_protocol::{
 
 use crate::broadcaster::{self, Broadcaster, BroadcasterRegistry};
 use crate::duck;
-use crate::streamreader::{read_pcm_frame, stream_chunk_ms, FrameRead, Pacer};
+use crate::streamreader::{drain_tail, read_pcm_frame, stream_chunk_ms, FrameRead, Pacer};
 
 /// Silence published before the media starts, so every client has switched
 /// streams and re-opened its output before the first real sample is due.
@@ -255,16 +254,7 @@ async fn play(
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("ffmpeg has no stdout"))?;
-    let stderr_task = {
-        let mut stderr = child.stderr.take();
-        tokio::spawn(async move {
-            let mut buf = Vec::with_capacity(4096);
-            if let Some(ref mut reader) = stderr {
-                let _ = AsyncReadExt::take(reader, 4096).read_to_end(&mut buf).await;
-            }
-            buf
-        })
-    };
+    let stderr_task = tokio::spawn(drain_tail(child.stderr.take(), 4096));
 
     let media_id = session.id.clone();
     let media_id = media_id.as_str();
@@ -313,8 +303,10 @@ async fn play(
         if let Some(frame) = pending_frame.take() {
             frames += 1;
             let pcm: Vec<i16> = frame
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
                 .collect();
             let ts = pacer.wait_for_slot().await;
             publish(&mut encoder, &mut enc_buf, &pcm, ts)?;
@@ -331,8 +323,10 @@ async fn play(
                     last_audio = Instant::now();
                     frames += 1;
                     let pcm: Vec<i16> = pcm_buf
-                        .chunks_exact(2)
-                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| i16::from_le_bytes(*c))
                         .collect();
                     let ts = pacer.wait_for_slot().await;
                     publish(&mut encoder, &mut enc_buf, &pcm, ts)?;

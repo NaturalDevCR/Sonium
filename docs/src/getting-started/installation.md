@@ -210,11 +210,11 @@ in the named volume, and publishes the control port only as
 it reachable from a trusted LAN, deliberately change the published port and
 add host-firewall restrictions; that does not add TLS or media authentication.
 The included stream reads stdin as a placeholder. Replace it with a mounted
-file/FIFO source for a persistent deployment. Only recoverable file/FIFO
-open/read/EOF conditions enter `recovering` and reopen automatically; terminal
+file/FIFO source for a persistent deployment. Only recoverable file/FIFO and
+`tcp://` open/read/EOF conditions enter `recovering` and reopen automatically; terminal
 path errors such as permissions, directories, unsupported paths, or symlink
 loops enter `error`. A `pipe://` child closing uses its separate restart loop
-and is not reported as this file/FIFO recovery state.
+and is not reported as this recovery state.
 
 The bootstrap profile temporarily receives the prompted value through its
 environment and its entrypoint pipes it to `sonium-server` over stdin; it never

@@ -42,6 +42,11 @@ impl Broadcaster {
         self.sender.subscribe()
     }
 
+    #[cfg(test)]
+    pub fn receiver_count(&self) -> usize {
+        self.sender.receiver_count()
+    }
+
     pub fn publish(&self, wire_bytes: Bytes) {
         metrics::ENCODED_CHUNKS
             .with_label_values(&[&self.stream_id])
