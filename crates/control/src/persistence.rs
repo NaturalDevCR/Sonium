@@ -7,8 +7,11 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sonium_protocol::messages::EqBand;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
+
+use crate::auth::replace_file;
 
 const STATE_FILE: &str = "sonium-state.json";
 const CURRENT_VERSION: u32 = 1;
@@ -101,8 +104,21 @@ impl PersistenceStore {
             }
             Err(e) => {
                 warn!(path = %self.path.display(), "Failed to load state file: {e} — starting fresh");
+                self.set_aside();
                 (Vec::new(), Vec::new(), Vec::new())
             }
+        }
+    }
+
+    /// Keep a file we cannot read, which the next save would otherwise replace.
+    fn set_aside(&self) {
+        let stamp = Utc::now().format("%Y%m%dT%H%M%S%3f");
+        let kept = self
+            .path
+            .with_file_name(format!("{STATE_FILE}.corrupt-{stamp}"));
+        match std::fs::rename(&self.path, &kept) {
+            Ok(()) => warn!(path = %kept.display(), "Unreadable state file kept for recovery"),
+            Err(e) => warn!("Could not set the unreadable state file aside: {e}"),
         }
     }
 
@@ -133,11 +149,92 @@ impl PersistenceStore {
         };
         match serde_json::to_string_pretty(&file) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(&self.path, json) {
+                if let Err(e) = self.replace(json.as_bytes()) {
                     warn!(path = %self.path.display(), "Failed to save state: {e}");
                 }
             }
             Err(e) => warn!("Failed to serialize state: {e}"),
         }
+    }
+
+    /// Write a complete new file and swap it in, so that a crash leaves either
+    /// the old state or the new one, never half a file.
+    ///
+    /// Deliberately no fsync: this runs on every volume change, and on an SD
+    /// card it would stall the server for long enough to interrupt audio.
+    fn replace(&self, contents: &[u8]) -> std::io::Result<()> {
+        let temp = self
+            .path
+            .with_file_name(format!(".{STATE_FILE}-{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let mut file = std::fs::File::create_new(&temp)?;
+            file.write_all(contents)?;
+            drop(file);
+            replace_file(&temp, &self.path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    fn group(id: &str) -> PersistedGroup {
+        PersistedGroup {
+            id: id.into(),
+            name: id.into(),
+            stream_id: "default".into(),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_state_file_is_kept_aside() {
+        let dir = tempdir().unwrap();
+        let store = PersistenceStore::new(dir.path());
+        let truncated = r#"{"version":1,"groups":[{"id":"kitchen","na"#;
+        std::fs::write(dir.path().join(STATE_FILE), truncated).unwrap();
+
+        assert!(store.load().0.is_empty());
+        store.save(&[group("new")], &[], &[]);
+
+        let files = files(dir.path());
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(store.load().0[0].id, "new");
+        let kept = files.iter().find(|f| f.contains("corrupt")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(kept)).unwrap(),
+            truncated
+        );
+    }
+
+    /// The old file must stay complete until the new one is: a reader that has
+    /// it open keeps seeing the old contents, so it was replaced, not rewritten.
+    #[test]
+    fn saving_replaces_the_file_instead_of_rewriting_it() {
+        use std::io::Read;
+        let dir = tempdir().unwrap();
+        let store = PersistenceStore::new(dir.path());
+        store.save(&[group("old")], &[], &[]);
+        let mut open = std::fs::File::open(dir.path().join(STATE_FILE)).unwrap();
+
+        store.save(&[group("new")], &[], &[]);
+
+        let mut seen = String::new();
+        open.read_to_string(&mut seen).unwrap();
+        assert!(seen.contains("\"old\""), "the old file was modified");
+        assert_eq!(store.load().0[0].id, "new");
+        assert_eq!(files(dir.path()), [STATE_FILE], "no temporary files left");
     }
 }
