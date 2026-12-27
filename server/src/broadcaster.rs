@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
+use crate::auto_buffer::StreamBuffer;
 use crate::metrics;
 
 /// Encoded audio frame ready to send on the wire.
@@ -15,7 +16,8 @@ pub struct AudioFrame {
 /// Fan-out hub for a single stream: encodes once, delivers to all sessions.
 pub struct Broadcaster {
     pub stream_id: String,
-    pub buffer_ms: u32,
+    /// Playout buffer of everyone listening to this stream.
+    pub buffer: Arc<StreamBuffer>,
     sender: broadcast::Sender<AudioFrame>,
     codec_header: Mutex<Option<Bytes>>,
 }
@@ -29,10 +31,15 @@ const BROADCAST_CAPACITY: usize = 2048;
 
 impl Broadcaster {
     pub fn new(stream_id: impl Into<String>, buffer_ms: u32) -> Self {
+        Self::with_buffer(stream_id, Arc::new(StreamBuffer::new(buffer_ms)))
+    }
+
+    /// A stream that plays in sync with another one because it shares its buffer.
+    pub fn with_buffer(stream_id: impl Into<String>, buffer: Arc<StreamBuffer>) -> Self {
         let (sender, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             stream_id: stream_id.into(),
-            buffer_ms,
+            buffer,
             sender,
             codec_header: Mutex::new(None),
         }

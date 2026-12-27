@@ -1041,7 +1041,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
         .unwrap_or_else(tokio::time::Instant::now);
     let mut pcm_filled = 0usize;
     let mut received_frame = false;
-    let mut pacer = Pacer::new(chunk_ms, bc.buffer_ms);
+    let mut pacer = Pacer::new(chunk_ms, bc.buffer.ms());
 
     loop {
         // ── Try to read one frame ─────────────────────────────────────────

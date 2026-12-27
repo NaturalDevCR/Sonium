@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
@@ -51,6 +51,7 @@ use sonium_protocol::{
 };
 use sonium_transport::{sender::MediaSender, ArqSender, RtpUdpMediaSender, TransportMode};
 
+use crate::auto_buffer::SessionBuffer;
 use crate::broadcaster::{lookup, AudioFrame, BroadcasterRegistry};
 use crate::metrics;
 
@@ -67,9 +68,6 @@ const TCP_SNDBUF: u32 = 262_144;
 // Consecutive clean health-report intervals required before leaving Recovering.
 // At the default 2-second reporting cadence this equals 10 seconds of clean signal.
 const STABLE_STREAK_REQUIRED: u32 = 5;
-const AUTO_BUFFER_CLEAN_INTERVALS_BEFORE_STEP_DOWN: u32 = 8;
-const AUTO_BUFFER_RTP_BURST_THRESHOLD: u32 = 6;
-const AUTO_BUFFER_STALE_BURST_THRESHOLD: u32 = 4;
 
 /// A global admission slot held for the complete lifetime of one TCP session.
 /// Dropping it releases capacity on every normal, error, or cancellation path.
@@ -234,122 +232,6 @@ async fn tcp_writer_task(
     warn!(%peer, audio_frames_written, audio_frames_dropped, slow_writes, "writer task exiting");
 }
 
-#[derive(Debug)]
-struct AutoBufferTuner {
-    enabled: bool,
-    min_ms: u32,
-    max_ms: u32,
-    step_up_ms: u32,
-    step_down_ms: u32,
-    cooldown: Duration,
-    last_adjust: Instant,
-    last_underrun: u32,
-    last_stale: u32,
-    last_rtp_gaps: u32,
-    last_rtp_concealed: u32,
-    last_rtp_decode_errors: u32,
-    clean_intervals: u32,
-}
-
-impl AutoBufferTuner {
-    fn from_config(cfg: &ServerConfig) -> Self {
-        let min_ms = cfg.server.auto_buffer.min_ms.max(40);
-        let max_ms = cfg.server.auto_buffer.max_ms.max(min_ms);
-        Self {
-            enabled: cfg.server.auto_buffer.enabled,
-            min_ms,
-            max_ms,
-            step_up_ms: cfg.server.auto_buffer.step_up_ms.max(20),
-            step_down_ms: cfg.server.auto_buffer.step_down_ms.max(10),
-            cooldown: Duration::from_millis(cfg.server.auto_buffer.cooldown_ms.max(1_000)),
-            last_adjust: Instant::now(),
-            last_underrun: 0,
-            last_stale: 0,
-            last_rtp_gaps: 0,
-            last_rtp_concealed: 0,
-            last_rtp_decode_errors: 0,
-            clean_intervals: 0,
-        }
-    }
-
-    fn on_health(&mut self, report: &HealthReport, current_buffer_ms: u32) -> Option<u32> {
-        if !self.enabled {
-            self.remember(report);
-            return None;
-        }
-
-        let now = Instant::now();
-        let underrun_delta = report.underrun_count.saturating_sub(self.last_underrun);
-        let stale_delta = report.stale_drop_count.saturating_sub(self.last_stale);
-        let rtp_gap_delta = report.rtp_sequence_gaps.saturating_sub(self.last_rtp_gaps);
-        let rtp_concealed_delta = report
-            .rtp_concealed_packets
-            .saturating_sub(self.last_rtp_concealed);
-        let rtp_decode_error_delta = report
-            .rtp_decode_error_count
-            .saturating_sub(self.last_rtp_decode_errors);
-        let high_jitter = report.jitter_ms > (current_buffer_ms.saturating_mul(7) / 10).max(80);
-        let low_jitter = report.jitter_ms < (current_buffer_ms.saturating_mul(35) / 100).max(40);
-        let stale_burst = stale_delta > AUTO_BUFFER_STALE_BURST_THRESHOLD;
-        let rtp_burst = rtp_gap_delta > AUTO_BUFFER_RTP_BURST_THRESHOLD
-            || rtp_concealed_delta > AUTO_BUFFER_RTP_BURST_THRESHOLD;
-        let rtp_activity =
-            rtp_gap_delta > 0 || rtp_concealed_delta > 0 || rtp_decode_error_delta > 0;
-        let unhealthy = underrun_delta > 0
-            || stale_delta > 0
-            || high_jitter
-            || rtp_decode_error_delta > 0
-            || rtp_burst;
-
-        if unhealthy || rtp_activity {
-            self.clean_intervals = 0;
-        } else {
-            self.clean_intervals = self.clean_intervals.saturating_add(1);
-        }
-
-        self.remember(report);
-
-        if now.duration_since(self.last_adjust) < self.cooldown {
-            return None;
-        }
-
-        if unhealthy && current_buffer_ms < self.max_ms {
-            self.last_adjust = now;
-            let severe =
-                underrun_delta > 0 || stale_burst || rtp_burst || rtp_decode_error_delta > 0;
-            let step = if severe {
-                self.step_up_ms.saturating_mul(2)
-            } else {
-                self.step_up_ms
-            };
-            return Some(current_buffer_ms.saturating_add(step).min(self.max_ms));
-        }
-
-        if self.clean_intervals >= AUTO_BUFFER_CLEAN_INTERVALS_BEFORE_STEP_DOWN
-            && low_jitter
-            && current_buffer_ms > self.min_ms
-        {
-            self.last_adjust = now;
-            self.clean_intervals = 0;
-            return Some(
-                current_buffer_ms
-                    .saturating_sub(self.step_down_ms)
-                    .max(self.min_ms),
-            );
-        }
-
-        None
-    }
-
-    fn remember(&mut self, report: &HealthReport) {
-        self.last_underrun = report.underrun_count;
-        self.last_stale = report.stale_drop_count;
-        self.last_rtp_gaps = report.rtp_sequence_gaps;
-        self.last_rtp_concealed = report.rtp_concealed_packets;
-        self.last_rtp_decode_errors = report.rtp_decode_error_count;
-    }
-}
-
 #[derive(Debug, Default)]
 struct HealthTransitionTracker {
     last_report: Option<HealthReport>,
@@ -441,12 +323,6 @@ fn classify_health_report(
         return AudioHealthState::Buffering;
     }
 
-    let underrun_delta = report
-        .underrun_count
-        .saturating_sub(previous.underrun_count);
-    let stale_delta = report
-        .stale_drop_count
-        .saturating_sub(previous.stale_drop_count);
     let high_jitter = report.jitter_ms > jitter_warning_ms(current_buffer_ms);
     let low_buffer = playout_queue_ms < low_buffer_warning_ms(current_buffer_ms);
     let callback_unhealthy =
@@ -465,9 +341,10 @@ fn classify_health_report(
     // path.  Decode errors and larger gap bursts remain hard signals.
     let rtp_degraded = rtp_gap_delta > 2 || rtp_decode_error_delta > 0;
 
-    if underrun_delta > 0 {
+    // Clients reset these two after every report; the RTP counters keep growing.
+    if report.underrun_count > 0 {
         AudioHealthState::Underrun
-    } else if stale_delta > 0
+    } else if report.stale_drop_count > 0
         || report.overrun_count > 0
         || high_jitter
         || low_buffer
@@ -633,12 +510,7 @@ async fn session_loop(
     let (init_eq_bands, init_eq_enabled) = state.get_stream_eq(&stream_id).unwrap_or_default();
 
     // Send initial ServerSettings.
-    let init_buffer = bc
-        .as_ref()
-        .map(|b| b.buffer_ms)
-        .unwrap_or(cfg.server.audio.buffer_ms);
-    let mut current_buffer_ms = init_buffer;
-    let mut auto_buffer_tuner = AutoBufferTuner::from_config(&cfg);
+    let mut buffer = SessionBuffer::new(bc.as_ref().map(|b| b.buffer.clone()), &cfg);
 
     // Determine transport mode from runtime state (operator-mutable via API).
     let transport_mode = state.transport_mode();
@@ -717,7 +589,7 @@ async fn session_loop(
     // Queue initial ServerSettings via control channel.
     {
         let settings = ServerSettings {
-            buffer_ms: current_buffer_ms as i32,
+            buffer_ms: buffer.ms() as i32,
             output_prefill_ms: cfg.server.audio.output_prefill_ms,
             latency: init_latency,
             volume: init_vol.0,
@@ -734,7 +606,7 @@ async fn session_loop(
             &ctrl_tx,
             Message::ServerSettings(settings).encode_with_header(hdr),
         )?;
-        info!(%peer, buffer_ms = current_buffer_ms, "ServerSettings sent to client");
+        info!(%peer, buffer_ms = buffer.ms(), "ServerSettings sent to client");
     }
 
     info!(%peer, stream = %stream_id, transport = %effective_mode, "Session ready");
@@ -888,6 +760,14 @@ async fn session_loop(
                 }
             }
 
+            // ── The stream's buffer moved: every client follows ───────────
+            _ = buffer.changed() => {
+                if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                    break Err(error);
+                }
+                debug!(%peer, stream = %stream_id, buffer_ms = buffer.ms(), "Auto buffer adjusted");
+            }
+
             // ── Incoming message from client ──────────────────────────────
             incoming = incoming_rx.recv() => {
                 let Some(incoming) = incoming else {
@@ -902,12 +782,9 @@ async fn session_loop(
                                 state: &state,
                                 client_id,
                                 session_generation,
-                                current_buffer_ms: &mut current_buffer_ms,
-                                auto_buffer_tuner: &mut auto_buffer_tuner,
+                                buffer: &mut buffer,
                                 health_tracker: &mut health_tracker,
                                 transport_mode: effective_mode.to_string(),
-                                server_udp_port,
-                                output_prefill_ms: cfg.server.audio.output_prefill_ms,
                             },
                             hdr,
                             &payload,
@@ -961,7 +838,7 @@ async fn session_loop(
                         }
                         group_id = new_gid.clone();
                         // Follow the new group's stream (or an active media override).
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
                             break Err(error);
                         }
                     }
@@ -970,7 +847,7 @@ async fn session_loop(
                         if gid == group_id =>
                     {
                         // An active media override keeps priority over the group stream.
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
                             break Err(error);
                         }
                     }
@@ -981,7 +858,7 @@ async fn session_loop(
                         // The stream we are listening to was restarted (e.g. config
                         // reload). Forget it, so that switching subscribes again.
                         stream_id.clear();
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
                             break Err(error);
                         }
                     }
@@ -1004,7 +881,7 @@ async fn session_loop(
                         let lat = c.as_ref().map(|c| c.latency_ms).unwrap_or(0);
                         let obs = c.as_ref().map(|c| c.observability_enabled).unwrap_or(false);
                         let (eq, en) = state.get_stream_eq(&stream_id).unwrap_or_default();
-                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, current_buffer_ms, volume, muted, lat, eq, en, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
+                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, buffer.ms(), volume, muted, lat, eq, en, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
                             break Err(error);
                         }
                         debug!(%peer, volume, muted, "Volume settings pushed to client");
@@ -1016,7 +893,7 @@ async fn session_loop(
                         let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
                         let obs = state.get_client(client_id).map(|c| c.observability_enabled).unwrap_or(false);
                         let (eq, en) = state.get_stream_eq(&stream_id).unwrap_or_default();
-                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, current_buffer_ms, vol, muted, latency_ms, eq, en, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
+                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, buffer.ms(), vol, muted, latency_ms, eq, en, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
                             break Err(error);
                         }
                         debug!(%peer, latency_ms, "Latency settings pushed to client");
@@ -1035,7 +912,7 @@ async fn session_loop(
                         let c = state.get_client(client_id);
                         let lat = c.as_ref().map(|c| c.latency_ms).unwrap_or(0);
                         let obs = c.as_ref().map(|c| c.observability_enabled).unwrap_or(false);
-                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, current_buffer_ms, vol, muted, lat, eq_bands, enabled, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
+                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, buffer.ms(), vol, muted, lat, eq_bands, enabled, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
                             break Err(error);
                         }
                         debug!(%peer, stream_id, "Stream EQ settings pushed to client");
@@ -1044,7 +921,7 @@ async fn session_loop(
                     Ok(Event::MediaStarted { media })
                         if media.client_ids.iter().any(|c| c == client_id) =>
                     {
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
                             break Err(error);
                         }
                     }
@@ -1052,7 +929,7 @@ async fn session_loop(
                     Ok(Event::MediaFinished { client_ids, .. })
                         if client_ids.iter().any(|c| c == client_id) =>
                     {
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
                             break Err(error);
                         }
                     }
@@ -1062,7 +939,7 @@ async fn session_loop(
                         // Events may have been missed: resynchronise the stream.
                         if let Some(sid) = state.client_stream_id(client_id) {
                             if sid != stream_id {
-                                if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                                if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
                             break Err(error);
                         }
                             }
@@ -1099,7 +976,7 @@ fn media_switch(
     audio_rx: &mut Option<broadcast::Receiver<AudioFrame>>,
     stream_id: &mut String,
     bc: &mut Option<Arc<crate::broadcaster::Broadcaster>>,
-    current_buffer_ms: &mut u32,
+    buffer: &mut SessionBuffer,
     cfg: &ServerConfig,
     effective_mode: &TransportMode,
     server_udp_port: u16,
@@ -1145,10 +1022,7 @@ fn media_switch(
         *drop_through = None;
         switch_stream(ctrl_tx, registry, audio_rx, stream_id, bc, &target)?;
     }
-    *current_buffer_ms = bc
-        .as_ref()
-        .map(|x| x.buffer_ms)
-        .unwrap_or(cfg.server.audio.buffer_ms);
+    buffer.follow(bc.as_ref().map(|b| b.buffer.clone()));
 
     let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
     let c = state.get_client(client_id);
@@ -1161,7 +1035,7 @@ fn media_switch(
     let (eq, en) = state.get_stream_eq(&eq_stream).unwrap_or_default();
     send_server_settings_via_channel(
         ctrl_tx,
-        *current_buffer_ms,
+        buffer.ms(),
         vol,
         muted,
         lat,
@@ -1269,12 +1143,9 @@ struct ClientMsgContext<'a> {
     state: &'a ServerState,
     client_id: &'a str,
     session_generation: u64,
-    current_buffer_ms: &'a mut u32,
-    auto_buffer_tuner: &'a mut AutoBufferTuner,
+    buffer: &'a mut SessionBuffer,
     health_tracker: &'a mut HealthTransitionTracker,
     transport_mode: String,
-    server_udp_port: u16,
-    output_prefill_ms: u32,
 }
 
 async fn handle_client_msg(
@@ -1327,7 +1198,7 @@ async fn handle_client_msg(
                     ctx.client_id,
                     &ctx.transport_mode,
                     &health,
-                    *ctx.current_buffer_ms,
+                    ctx.buffer.ms(),
                 );
                 metrics::observe_client_health(
                     ctx.client_id,
@@ -1336,37 +1207,7 @@ async fn handle_client_msg(
                     health_state,
                 );
 
-                if let Some(next_buffer_ms) = ctx
-                    .auto_buffer_tuner
-                    .on_health(&health, *ctx.current_buffer_ms)
-                {
-                    let (volume, muted) =
-                        ctx.state.get_volume(ctx.client_id).unwrap_or((100, false));
-                    let c = ctx.state.get_client(ctx.client_id);
-                    let latency_ms = c.as_ref().map(|x| x.latency_ms).unwrap_or(0);
-                    let obs = c.as_ref().map(|x| x.observability_enabled).unwrap_or(false);
-                    let stream_id = ctx
-                        .state
-                        .client_stream_id(ctx.client_id)
-                        .unwrap_or_else(|| "default".into());
-                    let (eq_bands, eq_enabled) =
-                        ctx.state.get_stream_eq(&stream_id).unwrap_or_default();
-                    send_server_settings_via_channel(
-                        ctx.ctrl_tx,
-                        next_buffer_ms,
-                        volume,
-                        muted,
-                        latency_ms,
-                        eq_bands,
-                        eq_enabled,
-                        obs,
-                        ctx.transport_mode.clone(),
-                        ctx.server_udp_port,
-                        ctx.output_prefill_ms,
-                    )?;
-                    *ctx.current_buffer_ms = next_buffer_ms;
-                    debug!(client_id = %ctx.client_id, buffer_ms = next_buffer_ms, "Auto buffer adjusted");
-                }
+                ctx.buffer.on_health(&health);
                 // Always store the latest health snapshot so the sync page and
                 // group-sync calculations have up-to-date data.
                 ctx.state.set_client_health(ctx.client_id, health);
@@ -2000,7 +1841,7 @@ mod tests {
                 "pcm",
                 "48000:16:2",
                 "test",
-                bc.buffer_ms,
+                bc.buffer.ms(),
                 true,
                 20,
                 false,
@@ -2072,6 +1913,80 @@ mod tests {
         };
         assert_eq!(settings.buffer_ms, 400);
         session.abort();
+    }
+
+    /// The buffer decides when audio is played, so rooms on one stream only
+    /// stay in sync if automatic tuning moves all of them together.
+    #[tokio::test]
+    async fn auto_buffer_moves_every_client_of_the_stream_together() {
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let registry = crate::broadcaster::new_registry();
+        crate::broadcaster::register(
+            &registry,
+            Arc::new(crate::broadcaster::Broadcaster::new("default", 200)),
+        );
+        let mut cfg = ServerConfig::default();
+        cfg.server.auto_buffer.enabled = true;
+        cfg.server.auto_buffer.step_up_ms = 100;
+        cfg.server.auto_buffer.cooldown_ms = 1_000;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        async fn next_buffer(client: &mut TcpStream) -> i32 {
+            match timeout(Duration::from_secs(2), read_message(client)).await {
+                Ok(Ok(Message::ServerSettings(settings))) => settings.buffer_ms,
+                other => panic!("expected settings, got {other:?}"),
+            }
+        }
+        let join = |id: &'static str| {
+            let (state, registry, cfg) = (state.clone(), registry.clone(), cfg.clone());
+            let listener = &listener;
+            async move {
+                let client = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (server_stream, peer) = listener.accept().await.unwrap();
+                state
+                    .try_client_connected(id, id, "Sonium", "linux", "x", peer, 4)
+                    .unwrap();
+                let (reader, writer) = server_stream.into_split();
+                tokio::spawn(session_loop(
+                    reader,
+                    writer,
+                    peer,
+                    SessionLoopContext {
+                        registry,
+                        cfg,
+                        state,
+                        client_id: id.into(),
+                        session_generation: 1,
+                        udp_socket: None,
+                        hello_udp_port: 0,
+                        nack_router: crate::nack_router::NackRouter::new(),
+                    },
+                ));
+                client
+            }
+        };
+        let mut good = join("good-wifi").await;
+        let mut bad = join("bad-wifi").await;
+        assert_eq!(next_buffer(&mut good).await, 200);
+        assert_eq!(next_buffer(&mut bad).await, 200);
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let late_chunks = HealthReport::new(0, 0, 1, 150, 5, 0);
+        bad.write_all(&Message::HealthReport(late_chunks).encode())
+            .await
+            .unwrap();
+        assert_eq!(next_buffer(&mut bad).await, 300);
+        assert_eq!(next_buffer(&mut good).await, 300);
+
+        let mut late_joiner = join("late-joiner").await;
+        assert_eq!(next_buffer(&mut late_joiner).await, 300);
     }
 
     #[tokio::test]
@@ -2189,6 +2104,22 @@ mod tests {
         assert_eq!(feed(&mut t, &r1), AudioHealthState::Underrun);
     }
 
+    /// Clients reset their counters after every report, so the same number
+    /// twice in a row means the problem is still there.
+    #[test]
+    fn a_client_that_keeps_underrunning_does_not_look_recovered() {
+        let mut t = HealthTransitionTracker::default();
+        let r0 = stable_report();
+        feed(&mut t, &r0);
+        let underrun = underrun_report(&r0);
+        feed(&mut t, &underrun);
+        assert_eq!(feed(&mut t, &underrun), AudioHealthState::Underrun);
+
+        let late = stale_report(&r0);
+        feed(&mut t, &late);
+        assert_eq!(feed(&mut t, &late), AudioHealthState::Degraded);
+    }
+
     #[test]
     fn single_clean_interval_after_underrun_is_recovering_not_stable() {
         let mut t = HealthTransitionTracker::default();
@@ -2197,7 +2128,7 @@ mod tests {
         let r1 = underrun_report(&r0);
         feed(&mut t, &r1);
         // One clean interval — must be Recovering, not Stable yet.
-        assert_eq!(feed(&mut t, &r1), AudioHealthState::Recovering);
+        assert_eq!(feed(&mut t, &r0), AudioHealthState::Recovering);
     }
 
     #[test]
@@ -2210,12 +2141,12 @@ mod tests {
 
         // Feed STABLE_STREAK_REQUIRED - 1 clean intervals; should stay Recovering.
         for _ in 0..STABLE_STREAK_REQUIRED - 1 {
-            let s = feed(&mut t, &r_bad);
+            let s = feed(&mut t, &r0);
             assert_eq!(s, AudioHealthState::Recovering);
         }
 
         // The STABLE_STREAK_REQUIRED-th clean interval promotes to Stable.
-        assert_eq!(feed(&mut t, &r_bad), AudioHealthState::Stable);
+        assert_eq!(feed(&mut t, &r0), AudioHealthState::Stable);
     }
 
     #[test]
@@ -2227,15 +2158,15 @@ mod tests {
         feed(&mut t, &r_bad);
 
         // Two clean intervals into recovery…
-        feed(&mut t, &r_bad);
-        feed(&mut t, &r_bad);
+        feed(&mut t, &r0);
+        feed(&mut t, &r0);
 
         // …then a new stale burst — resets streak, back to Degraded.
         let r_stale = stale_report(&r_bad);
         assert_eq!(feed(&mut t, &r_stale), AudioHealthState::Degraded);
 
         // Next clean interval restarts recovery (streak = 1).
-        assert_eq!(feed(&mut t, &r_stale), AudioHealthState::Recovering);
+        assert_eq!(feed(&mut t, &r0), AudioHealthState::Recovering);
     }
 
     #[test]
@@ -2255,78 +2186,5 @@ mod tests {
         feed(&mut t, &r0);
         let r1 = stale_report(&r0);
         assert_eq!(feed(&mut t, &r1), AudioHealthState::Degraded);
-    }
-
-    fn auto_tuner() -> AutoBufferTuner {
-        AutoBufferTuner {
-            enabled: true,
-            min_ms: 1200,
-            max_ms: 2400,
-            step_up_ms: 200,
-            step_down_ms: 50,
-            cooldown: Duration::from_secs(4),
-            last_adjust: Instant::now() - Duration::from_secs(10),
-            last_underrun: 0,
-            last_stale: 0,
-            last_rtp_gaps: 0,
-            last_rtp_concealed: 0,
-            last_rtp_decode_errors: 0,
-            clean_intervals: 0,
-        }
-    }
-
-    fn rtp_report(stale_drops: u32, gaps: u32, concealed: u32, jitter_ms: u32) -> HealthReport {
-        HealthReport::new(0, 0, stale_drops, 1000, jitter_ms, 0)
-            .with_rtp_metrics(10_000, gaps, 0, concealed)
-    }
-
-    #[test]
-    fn auto_buffer_steps_up_on_stale_delta() {
-        let mut t = auto_tuner();
-        let report = rtp_report(1, 0, 0, 0);
-
-        assert_eq!(t.on_health(&report, 1200), Some(1400));
-    }
-
-    #[test]
-    fn auto_buffer_uses_larger_step_for_rtp_burst() {
-        let mut t = auto_tuner();
-        let report = rtp_report(0, AUTO_BUFFER_RTP_BURST_THRESHOLD + 1, 0, 0);
-
-        assert_eq!(t.on_health(&report, 1200), Some(1600));
-    }
-
-    #[test]
-    fn auto_buffer_step_up_saturates_at_the_configured_maximum() {
-        let mut t = auto_tuner();
-        t.max_ms = u32::MAX;
-        t.step_up_ms = u32::MAX;
-        let report = rtp_report(1, 0, 0, 0);
-
-        assert_eq!(t.on_health(&report, u32::MAX - 1), Some(u32::MAX));
-    }
-
-    #[test]
-    fn auto_buffer_does_not_step_down_on_recent_rtp_activity() {
-        let mut t = auto_tuner();
-        t.clean_intervals = AUTO_BUFFER_CLEAN_INTERVALS_BEFORE_STEP_DOWN;
-        let report = rtp_report(0, 1, 1, 0);
-
-        assert_eq!(t.on_health(&report, 1600), None);
-        assert_eq!(t.clean_intervals, 0);
-    }
-
-    #[test]
-    fn auto_buffer_steps_down_only_after_sustained_clean_reports() {
-        let mut t = auto_tuner();
-        let clean = rtp_report(0, 0, 0, 0);
-
-        for _ in 0..AUTO_BUFFER_CLEAN_INTERVALS_BEFORE_STEP_DOWN - 1 {
-            t.last_adjust = Instant::now() - Duration::from_secs(10);
-            assert_eq!(t.on_health(&clean, 1600), None);
-        }
-
-        t.last_adjust = Instant::now() - Duration::from_secs(10);
-        assert_eq!(t.on_health(&clean, 1600), Some(1550));
     }
 }

@@ -40,7 +40,7 @@ chunk_ms          = 10        # Global encoded chunk default
 output_prefill_ms = 0         # Local audio-device prefill; 0 = automatic
 
 [server.auto_buffer]
-enabled       = false         # Enable dynamic buffer tuning from health telemetry
+enabled       = false         # Tune each stream's buffer from client health
 min_ms        = 20            # Lower clamp for auto mode
 max_ms        = 3000          # Upper clamp for auto mode
 step_up_ms    = 120           # Increase step when underruns/jitter spikes appear
@@ -156,8 +156,8 @@ uses safe frame durations:
 
 ### Auto-Buffer Tuning
 
-When `enabled`, the server monitors each client's health reports and adjusts
-`buffer_ms` automatically:
+When `enabled`, the server watches the health reports of every client and adjusts
+the buffer of the stream they play:
 
 ```toml
 [server.auto_buffer]
@@ -169,14 +169,14 @@ step_down_ms  = 40
 cooldown_ms   = 8000
 ```
 
-- **Steps up** on underruns or high jitter
-- **Steps down** during sustained stability
+- **Steps up** when any client reports underruns, late chunks or high jitter
+- **Steps down** only after every client has been stable for a while
 - Respects `min_ms`/`max_ms` bounds
 
-> **Do not enable this for rooms that must play in sync.** Each client gets its
-> own buffer, and the buffer decides when audio is played, so clients in the same
-> group drift apart by the difference. Use a fixed `buffer_ms` large enough for
-> the slowest client instead. The server logs a warning when it is enabled.
+> The buffer belongs to the stream, so all its clients move together and rooms
+> stay in sync. The client with the worst network therefore sets the latency of
+> everyone on that stream, and each adjustment can be heard as one short skip. The
+> stream starts again from its configured `buffer_ms` when the server restarts.
 
 ### External Process and Radio Streams
 

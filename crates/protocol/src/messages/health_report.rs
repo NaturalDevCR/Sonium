@@ -106,11 +106,12 @@ pub fn low_buffer_warning_ms(target_buffer_ms: u32) -> u32 {
 /// Real-time health metrics from a client playback session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HealthReport {
-    /// Number of times the playback buffer ran dry (underrun).
+    /// Number of times the playback buffer ran dry since the previous report.
     pub underrun_count: u32,
     /// Number of samples dropped due to buffer overflow (overrun).
     pub overrun_count: u32,
-    /// Number of chunks dropped because they arrived after their playout time.
+    /// Number of chunks dropped since the previous report because they arrived
+    /// after their playout time.
     pub stale_drop_count: u32,
     /// Current depth of the jitter buffer in milliseconds.
     pub buffer_depth_ms: u32,

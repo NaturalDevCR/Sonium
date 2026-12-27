@@ -56,8 +56,8 @@ output_prefill_ms = 0
 [server.auto_buffer]
 
 # Experimental. When enabled, the server watches client health reports and
-# nudges buffers up/down within these limits. Buffers are per client, so clients
-# in one group stop playing in sync: keep it off for multi-room playback.
+# nudges the buffer of each stream up/down within these limits. All clients of a
+# stream share one buffer, so they stay in sync.
 enabled = false
 min_ms = 20
 max_ms = 3000

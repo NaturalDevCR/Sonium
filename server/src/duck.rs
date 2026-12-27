@@ -201,7 +201,10 @@ async fn run(
             }
         };
         let stream_id = format!("{id}-{index}");
-        let bc = Arc::new(Broadcaster::new(&stream_id, plan.base.buffer_ms));
+        let bc = Arc::new(Broadcaster::with_buffer(
+            &stream_id,
+            plan.base.buffer.clone(),
+        ));
         bc.set_codec_header(plan.header.clone());
         broadcaster::register(&registry, bc.clone());
 
@@ -218,7 +221,7 @@ async fn run(
             decoder: plan.decoder,
             encoder: plan.encoder,
             fmt: plan.fmt,
-            buffer_ms: plan.base.buffer_ms,
+            buffer_ms: plan.base.buffer.ms(),
             params,
             out: bc,
             stream_id,

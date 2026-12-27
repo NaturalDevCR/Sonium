@@ -168,7 +168,7 @@ pub struct ServerNet {
 
     /// Audio timing settings (`[server.audio]`).
     pub audio: AudioConfig,
-    /// Automatic per-client jitter-buffer tuning (`[server.auto_buffer]`).
+    /// Automatic per-stream jitter-buffer tuning (`[server.auto_buffer]`).
     pub auto_buffer: AutoBufferConfig,
     /// Media transport selection (`[server.transport]`).
     pub transport: TransportConfig,
