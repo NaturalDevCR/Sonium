@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { useServerStore } from '@/stores/server';
 import { useAuthStore } from '@/stores/auth';
 import { api } from '@/lib/api';
+import NowPlaying from '@/components/NowPlaying.vue';
 import StreamBadge from '@/components/StreamBadge.vue';
 import VolumeControl from '@/components/VolumeControl.vue';
 import LevelMeter from '@/components/LevelMeter.vue';
@@ -158,6 +159,13 @@ async function createGroup() {
               <StreamBadge v-if="stream" :status="stream.status" :codec="stream.codec" :recovery="stream.recovery" />
             </div>
           </div>
+
+          <NowPlaying
+            v-if="stream?.metadata"
+            :metadata="stream.metadata"
+            :playing="stream.status === 'playing'"
+            class="mt-3"
+          />
 
           <!-- Stream selector -->
           <div v-if="auth.isOperator" class="mt-3 flex items-center gap-2">

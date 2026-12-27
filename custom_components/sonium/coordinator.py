@@ -17,6 +17,7 @@ from .models import (
     SoniumData,
     SoniumGroup,
     SoniumStream,
+    StreamMetadata,
     StreamRecovery,
 )
 
@@ -205,6 +206,15 @@ class SoniumCoordinator(DataUpdateCoordinator[SoniumData]):
                 s.recovery = (
                     StreamRecovery.from_dict(event["recovery"])
                     if event.get("recovery")
+                    else None
+                )
+
+        elif ev_type == "stream_metadata":
+            s = data.streams.get(event["stream_id"])
+            if s:
+                s.metadata = (
+                    StreamMetadata.from_dict(event["metadata"])
+                    if event.get("metadata")
                     else None
                 )
 

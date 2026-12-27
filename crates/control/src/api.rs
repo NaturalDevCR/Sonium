@@ -12,7 +12,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Extension, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,10 @@ pub fn router(state: AppState) -> Router {
         .route("/clients/:id/group", patch(patch_client_group))
         .route("/clients/:id/name", patch(patch_client_name))
         .route("/streams/:id/eq", patch(patch_stream_eq))
+        .route(
+            "/streams/:id/metadata",
+            put(put_stream_metadata).delete(delete_stream_metadata),
+        )
         .route("/clients/:id", delete(delete_client))
         .route("/groups", post(post_group))
         .route("/groups/:id", delete(delete_group))
@@ -413,6 +417,29 @@ async fn patch_transport(
 
 async fn get_streams(State(s): State<AppState>) -> impl IntoResponse {
     Json(s.all_streams())
+}
+
+async fn put_stream_metadata(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<crate::metadata::MetadataUpdate>,
+) -> Response {
+    match body.validate(chrono::Utc::now()) {
+        Ok(metadata) => stream_metadata_response(s.set_stream_metadata(&id, metadata)),
+        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn delete_stream_metadata(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    stream_metadata_response(s.set_stream_metadata(&id, None))
+}
+
+fn stream_metadata_response(found: bool) -> Response {
+    if found {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "stream not found").into_response()
+    }
 }
 
 // ── One-shot media (announcements / TTS / play_media) ────────────────────

@@ -363,6 +363,7 @@ async fn run_meta(
         if active_idx == Some(tagged.idx) {
             if forwarding != Some(tagged.idx) {
                 forwarding = Some(tagged.idx);
+                state.follow_stream_metadata(&stream.id, &source_ids[tagged.idx]);
                 let header = sources[tagged.idx].as_ref().and_then(|s| s.codec_header());
                 if let Some(header) = header.filter(|h| bc.codec_header().as_ref() != Some(h)) {
                     // Another codec or format: listeners need its header
@@ -2109,6 +2110,73 @@ mod tests {
         .await
         .expect("sessions were not told to fetch the new header");
         assert_eq!(meta.codec_header().unwrap(), "flac");
+        task.abort();
+    }
+
+    /// Whoever listens to a meta stream sees the song of the source on air.
+    #[tokio::test]
+    async fn meta_stream_shows_the_metadata_of_its_active_source() {
+        let registry = crate::broadcaster::new_registry();
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let song = |title: &str| sonium_control::metadata::StreamMetadata {
+            title: Some(title.into()),
+            artist: None,
+            album: None,
+            artwork_url: None,
+            duration_ms: None,
+            position_ms: None,
+            position_updated_at: None,
+        };
+        let mut sources = Vec::new();
+        for id in ["spotify", "radio", "meta"] {
+            state.register_stream(id, None, "pcm", "", "-", 200, false, 10, false, None, false);
+            let bc = Arc::new(Broadcaster::new(id, 200));
+            bc.set_codec_header(Bytes::from_static(b"pcm"));
+            crate::broadcaster::register(&registry, bc.clone());
+            sources.push(bc);
+        }
+        state.set_stream_metadata("spotify", Some(song("So What")));
+        state.set_stream_metadata("radio", Some(song("News")));
+
+        let mut events = state.events().subscribe();
+        let task = tokio::spawn(run_meta(
+            test_source("meta", "meta://spotify/radio".into()),
+            sources[2].clone(),
+            state.clone(),
+            registry,
+        ));
+        while sources[1].receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut next_title = async || {
+            timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Ok(Event::StreamMetadata {
+                        stream_id,
+                        metadata,
+                    }) = events.recv().await
+                    {
+                        if stream_id == "meta" {
+                            return metadata.and_then(|m| m.title);
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the meta stream did not change its metadata")
+        };
+
+        sources[1].publish(Bytes::from_static(b"frame"));
+        assert_eq!(next_title().await.as_deref(), Some("News"));
+        state.set_stream_metadata("radio", Some(song("Weather")));
+        assert_eq!(next_title().await.as_deref(), Some("Weather"));
+        sources[0].publish(Bytes::from_static(b"frame"));
+        assert_eq!(next_title().await.as_deref(), Some("So What"));
         task.abort();
     }
 

@@ -730,3 +730,130 @@ async fn delete_unknown_media_is_404() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+// ── Stream metadata ───────────────────────────────────────────────────────
+
+fn put_json(uri: &str, body: Value, token: &str) -> Request<Body> {
+    let mut request = patch_json(uri, body, token);
+    *request.method_mut() = Method::PUT;
+    request
+}
+
+async fn default_stream(app: &axum::Router, token: &str) -> Value {
+    let resp = app.clone().oneshot(get("/streams", token)).await.unwrap();
+    json_body(resp.into_body()).await[0].clone()
+}
+
+#[tokio::test]
+async fn published_metadata_is_served_and_broadcast_until_cleared() {
+    let (app, state, token) = make_app_with_state();
+    let mut events = state.events().subscribe();
+
+    let song = json!({
+        "title": "  So What ",
+        "artist": "Miles Davis",
+        "album": "Kind of Blue",
+        "artwork_url": "https://art.example.test/kob.jpg",
+        "duration_ms": 562_000,
+        "position_ms": 1_500
+    });
+    let resp = app
+        .clone()
+        .oneshot(put_json("/streams/default/metadata", song, &token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let metadata = default_stream(&app, &token).await["metadata"].clone();
+    assert_eq!(metadata["title"], "So What");
+    assert_eq!(metadata["artist"], "Miles Davis");
+    assert_eq!(metadata["album"], "Kind of Blue");
+    assert_eq!(metadata["artwork_url"], "https://art.example.test/kob.jpg");
+    assert_eq!(metadata["duration_ms"], 562_000);
+    assert_eq!(metadata["position_ms"], 1_500);
+    assert!(metadata["position_updated_at"].is_string());
+
+    let event = serde_json::to_value(events.recv().await.unwrap()).unwrap();
+    assert_eq!(event["type"], "stream_metadata");
+    assert_eq!(event["stream_id"], "default");
+    assert_eq!(event["metadata"], metadata);
+
+    // The next song replaces everything, so nothing of the old one is left.
+    app.clone()
+        .oneshot(put_json(
+            "/streams/default/metadata",
+            json!({"title": "Station ID"}),
+            &token,
+        ))
+        .await
+        .unwrap();
+    let metadata = default_stream(&app, &token).await["metadata"].clone();
+    assert_eq!(metadata, json!({"title": "Station ID"}));
+    events.recv().await.unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(delete("/streams/default/metadata", &token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(default_stream(&app, &token).await["metadata"].is_null());
+    let event = serde_json::to_value(events.recv().await.unwrap()).unwrap();
+    assert_eq!(
+        event,
+        json!({"type": "stream_metadata", "stream_id": "default", "metadata": null})
+    );
+}
+
+#[tokio::test]
+async fn metadata_rejects_unusable_input() {
+    let (app, _state, token) = make_app_with_state();
+    let put = |uri: &'static str, body: Value| {
+        let (app, request) = (app.clone(), put_json(uri, body, &token));
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+
+    assert_eq!(
+        put("/streams/nope/metadata", json!({"title": "x"})).await,
+        StatusCode::NOT_FOUND
+    );
+    for body in [
+        json!({"title": "x".repeat(513)}),
+        json!({"title": "x", "artwork_url": "javascript:alert(1)"}),
+        json!({"title": "x", "artwork_url": "file:///etc/passwd"}),
+        json!({"title": "x", "artwork_url": format!("https://e.test/{}", "x".repeat(2048))}),
+    ] {
+        assert_eq!(
+            put("/streams/default/metadata", body.clone()).await,
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+    }
+    assert!(default_stream(&app, &token).await["metadata"].is_null());
+}
+
+#[tokio::test]
+async fn viewers_cannot_publish_metadata() {
+    let state = Arc::new(ServerState::new(
+        Arc::new(EventBus::new()),
+        None,
+        vec![],
+        vec![],
+    ));
+    let (auth, _) = test_auth();
+    auth.create_user("viewer", "viewer-password", Role::Viewer)
+        .unwrap();
+    let viewer = auth.authenticate("viewer", "viewer-password").unwrap();
+    let token = auth.create_token(&viewer, 1);
+    let app = api::router(state).layer(axum::Extension(auth));
+
+    let resp = app
+        .oneshot(put_json(
+            "/streams/default/metadata",
+            json!({"title": "x"}),
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

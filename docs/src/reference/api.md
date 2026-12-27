@@ -49,7 +49,39 @@ No authentication by default.  Token-based auth is planned for Fase 10.
 ]
 ```
 
-`status` is one of `"playing"`, `"idle"`, `"error"`.
+`status` is one of `"playing"`, `"idle"`, `"recovering"`, `"error"`.
+`metadata` is present when the current song is known (see below).
+
+#### `PUT /api/streams/{id}/metadata`
+
+Publish what a stream is playing. Requires the `operator` or `admin` role. The
+web UI and the Home Assistant media players show it.
+
+```json
+{
+  "title":       "So What",
+  "artist":      "Miles Davis",
+  "album":       "Kind of Blue",
+  "artwork_url": "https://example.com/kind-of-blue.jpg",
+  "duration_ms": 562000,
+  "position_ms": 1500
+}
+```
+
+Every field is optional and each request replaces everything sent before, so
+include all known fields. Texts are limited to 512 characters; `artwork_url`
+must be an `http(s)://` URL that browsers on your network can open.
+`position_ms` is the position at the time of the request: publish it again after
+a seek, a pause or a resume.
+
+The server answers `204`, `400` for invalid values or `404` for an unknown stream,
+and adds `position_updated_at` to what it returns. Metadata is kept in memory
+only, and it is cleared when the server or the stream restarts. Publish to the
+real source: a `meta://` stream shows the metadata of its active source.
+
+#### `DELETE /api/streams/{id}/metadata`
+
+Clear it, for example when playback ends. Returns `204`.
 
 ---
 
@@ -187,7 +219,9 @@ Events are newline-delimited JSON objects with a `type` discriminant:
 ### Stream events
 
 ```json
-{ "type": "stream_status", "stream_id": "default", "status": "playing" }
+{ "type": "stream_status",   "stream_id": "default", "status": "playing" }
+{ "type": "stream_metadata", "stream_id": "default", "metadata": { "title": "So What", "artist": "Miles Davis" } }
+{ "type": "stream_metadata", "stream_id": "default", "metadata": null }
 ```
 
 ### Heartbeat

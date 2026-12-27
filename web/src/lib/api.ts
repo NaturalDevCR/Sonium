@@ -134,6 +134,18 @@ export interface StreamRecovery {
   retry_in_ms: number;
 }
 
+/** What a stream is playing, if a source or integration published it. */
+export interface StreamMetadata {
+  title?:       string;
+  artist?:      string;
+  album?:       string;
+  artwork_url?: string;
+  duration_ms?: number;
+  /** Position at `position_updated_at`; it advances while the stream plays. */
+  position_ms?: number;
+  position_updated_at?: string;
+}
+
 export interface Stream {
   id:           string;
   display_name?: string | null;
@@ -148,6 +160,7 @@ export interface Stream {
   silence_on_idle: boolean;
   status:       StreamStatus;
   recovery?:    StreamRecovery | null;
+  metadata?:    StreamMetadata | null;
   eq_bands?:    EqBand[];
   eq_enabled?:  boolean;
 }
@@ -232,6 +245,7 @@ export type Event =
   | { type: 'group_renamed';       group_id: string; name: string }
   | { type: 'group_stream_changed';group_id: string; stream_id: string }
   | { type: 'stream_status';       stream_id: string; status: StreamStatus; recovery?: StreamRecovery | null }
+  | { type: 'stream_metadata';     stream_id: string; metadata: StreamMetadata | null }
   | { type: 'heartbeat';           uptime_s: number }
   | { type: 'stream_level';        stream_id: string; rms_db: number }
   | { type: 'stream_eq_changed';   stream_id: string; eq_bands: EqBand[]; enabled: boolean }

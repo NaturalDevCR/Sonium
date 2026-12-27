@@ -155,6 +155,12 @@ export const useServerStore = defineStore('server', () => {
         );
         break;
 
+      case 'stream_metadata':
+        streams.value = streams.value.map((s) =>
+          s.id === event.stream_id ? { ...s, metadata: event.metadata } : s,
+        );
+        break;
+
       case 'heartbeat':
         uptime.value = event.uptime_s;
         break;

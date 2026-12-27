@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Optional
 
 
@@ -99,6 +100,32 @@ class StreamRecovery:
 
 
 @dataclass
+class StreamMetadata:
+    """What a stream is playing, as published to the server."""
+
+    title: Optional[str] = None
+    artist: Optional[str] = None
+    album: Optional[str] = None
+    artwork_url: Optional[str] = None
+    duration_ms: Optional[int] = None
+    position_ms: Optional[int] = None
+    position_updated_at: Optional[datetime] = None
+
+    @classmethod
+    def from_dict(cls, d: dict) -> StreamMetadata:
+        updated_at = d.get("position_updated_at")
+        return cls(
+            title=d.get("title"),
+            artist=d.get("artist"),
+            album=d.get("album"),
+            artwork_url=d.get("artwork_url"),
+            duration_ms=d.get("duration_ms"),
+            position_ms=d.get("position_ms"),
+            position_updated_at=datetime.fromisoformat(updated_at) if updated_at else None,
+        )
+
+
+@dataclass
 class SoniumStream:
     id: str
     display_name: Optional[str]
@@ -107,6 +134,8 @@ class SoniumStream:
     source: str
     status: str
     recovery: Optional[StreamRecovery] = None
+    # Missing on servers that do not publish it.
+    metadata: Optional[StreamMetadata] = None
 
     @property
     def name(self) -> str:
@@ -115,6 +144,7 @@ class SoniumStream:
     @classmethod
     def from_dict(cls, d: dict) -> SoniumStream:
         recovery = StreamRecovery.from_dict(d["recovery"]) if d.get("recovery") else None
+        metadata = StreamMetadata.from_dict(d["metadata"]) if d.get("metadata") else None
         return cls(
             id=d["id"],
             display_name=d.get("display_name") or None,
@@ -123,6 +153,7 @@ class SoniumStream:
             source=d.get("source", ""),
             status=d.get("status", "idle"),
             recovery=recovery,
+            metadata=metadata,
         )
 
 

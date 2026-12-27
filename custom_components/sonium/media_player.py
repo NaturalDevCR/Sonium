@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components import media_source
@@ -25,6 +26,7 @@ from .const import DOMAIN
 from .coordinator import SoniumCoordinator
 from .entity import SoniumEntity
 from .group_mute import GroupMuteError, aggregate_group_mute, async_set_group_mute
+from .models import StreamMetadata
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -136,6 +138,53 @@ class _SoniumPlayer(SoniumEntity, MediaPlayerEntity):
     def _media_ids(self) -> set[str]:
         raise NotImplementedError
 
+    @property
+    def _stream_id(self) -> str | None:
+        """The stream of the zone this player belongs to."""
+        raise NotImplementedError
+
+    @property
+    def _song(self) -> StreamMetadata | None:
+        """What the stream plays; unknown while an announcement plays here."""
+        if self._media_ids():
+            return None
+        stream = self.coordinator.data.streams.get(self._stream_id)
+        return stream.metadata if stream else None
+
+    @property
+    def media_content_type(self) -> str | None:
+        return MediaType.MUSIC if self.media_content_id or self._song else None
+
+    @property
+    def media_title(self) -> str | None:
+        return self._song.title if self._song else None
+
+    @property
+    def media_artist(self) -> str | None:
+        return self._song.artist if self._song else None
+
+    @property
+    def media_album_name(self) -> str | None:
+        return self._song.album if self._song else None
+
+    @property
+    def media_image_url(self) -> str | None:
+        return self._song.artwork_url if self._song else None
+
+    @property
+    def media_duration(self) -> int | None:
+        duration_ms = self._song.duration_ms if self._song else None
+        return None if duration_ms is None else duration_ms // 1000
+
+    @property
+    def media_position(self) -> int | None:
+        position_ms = self._song.position_ms if self._song else None
+        return None if position_ms is None else position_ms // 1000
+
+    @property
+    def media_position_updated_at(self) -> datetime | None:
+        return self._song.position_updated_at if self._song else None
+
     async def async_play_media(
         self,
         media_type: MediaType | str,
@@ -243,6 +292,11 @@ class SoniumGroupMediaPlayer(_SoniumPlayer):
         return {c.media_id for c in self._clients if c.media_id}
 
     @property
+    def _stream_id(self) -> str | None:
+        g = self._group
+        return g.stream_id if g else None
+
+    @property
     def name(self) -> str | None:
         g = self._group
         return g.name if g else None
@@ -263,10 +317,6 @@ class SoniumGroupMediaPlayer(_SoniumPlayer):
     def media_content_id(self) -> str | None:
         urls = [c.media_url for c in self._clients if c.media_url]
         return urls[0] if urls else None
-
-    @property
-    def media_content_type(self) -> str | None:
-        return MediaType.MUSIC if self.media_content_id else None
 
     @property
     def volume_level(self) -> float | None:
@@ -408,6 +458,12 @@ class SoniumClientMediaPlayer(_SoniumPlayer):
         return {client.media_id} if client and client.media_id else set()
 
     @property
+    def _stream_id(self) -> str | None:
+        client = self._client
+        group = self.coordinator.data.groups.get(client.group_id) if client else None
+        return group.stream_id if group else None
+
+    @property
     def state(self) -> MediaPlayerState | None:
         client = self._client
         if client is None:
@@ -428,10 +484,6 @@ class SoniumClientMediaPlayer(_SoniumPlayer):
     def media_content_id(self) -> str | None:
         client = self._client
         return client.media_url if client else None
-
-    @property
-    def media_content_type(self) -> str | None:
-        return MediaType.MUSIC if self.media_content_id else None
 
     @property
     def volume_level(self) -> float | None:

@@ -26,6 +26,7 @@ use crate::announcements::{
     AnnouncementLimits, AnnouncementRecord, AnnouncementTransition,
 };
 use crate::media::{MediaSession, PlayMediaRequest};
+use crate::metadata::StreamMetadata;
 use crate::persistence::{PersistedClient, PersistedGroup, PersistedStream, PersistenceStore};
 use crate::ws::EventBus;
 use sonium_common::config::validate_client_id;
@@ -141,6 +142,9 @@ pub struct StreamInfo {
     /// Reopen progress while a file/FIFO source waits for its producer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<StreamRecovery>,
+    /// What is playing, if a source or integration published it. Not persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<StreamMetadata>,
     /// Per-stream EQ bands (empty = flat).
     #[serde(default)]
     pub eq_bands: Vec<EqBand>,
@@ -200,6 +204,9 @@ pub struct ServerState {
     announcements: Mutex<AnnouncementScheduler>,
     announcement_controls: broadcast::Sender<AnnouncementControlV1>,
     streams: RwLock<HashMap<String, StreamInfo>>,
+    /// Virtual stream id → the stream whose metadata it shows. Lock it before
+    /// `streams`.
+    metadata_follows: Mutex<HashMap<String, String>>,
     events: Arc<EventBus>,
     start_time: DateTime<Utc>,
     persistence: Option<Arc<PersistenceStore>>,
@@ -283,6 +290,7 @@ impl ServerState {
                     silence_on_idle: false,
                     status: StreamStatus::Idle,
                     recovery: None,
+                    metadata: None,
                     eq_bands: ps.eq_bands.clone(),
                     eq_enabled: ps.eq_enabled,
                 },
@@ -306,6 +314,7 @@ impl ServerState {
                     silence_on_idle: false,
                     status: StreamStatus::Idle,
                     recovery: None,
+                    metadata: None,
                     eq_bands: vec![],
                     eq_enabled: true,
                 },
@@ -379,6 +388,7 @@ impl ServerState {
                 server_udp_port: 0,
             }),
             timezone: parking_lot::RwLock::new(None),
+            metadata_follows: Mutex::new(HashMap::new()),
             media: RwLock::new(MediaState::default()),
             media_backend: parking_lot::Mutex::new(None),
         }
@@ -1043,6 +1053,67 @@ impl ServerState {
         }
     }
 
+    /// Publish what a stream is playing, or `None` when that is no longer
+    /// known. Streams following it change too. `false` for an unknown stream.
+    pub fn set_stream_metadata(&self, stream_id: &str, metadata: Option<StreamMetadata>) -> bool {
+        let follows = self.metadata_follows.lock();
+        self.apply_stream_metadata(&follows, stream_id, metadata)
+    }
+
+    /// Make a virtual stream show the metadata of the source it is forwarding.
+    pub fn follow_stream_metadata(&self, stream_id: &str, source_id: &str) {
+        let mut follows = self.metadata_follows.lock();
+        follows.insert(stream_id.into(), source_id.into());
+        let metadata = self
+            .streams
+            .read()
+            .get(source_id)
+            .and_then(|s| s.metadata.clone());
+        self.apply_stream_metadata(&follows, stream_id, metadata);
+    }
+
+    fn forget_stream_metadata(&self, stream_id: &str) {
+        let mut follows = self.metadata_follows.lock();
+        follows.remove(stream_id);
+        self.apply_stream_metadata(&follows, stream_id, None);
+    }
+
+    fn apply_stream_metadata(
+        &self,
+        follows: &HashMap<String, String>,
+        stream_id: &str,
+        metadata: Option<StreamMetadata>,
+    ) -> bool {
+        let mut streams = self.streams.write();
+        if !streams.contains_key(stream_id) {
+            return false;
+        }
+        let mut targets = vec![stream_id];
+        let mut next = 0;
+        while let Some(source) = targets.get(next).copied() {
+            next += 1;
+            for (follower, followed) in follows {
+                if followed == source && !targets.contains(&follower.as_str()) {
+                    targets.push(follower);
+                }
+            }
+        }
+        for id in targets {
+            let Some(stream) = streams.get_mut(id) else {
+                continue;
+            };
+            if stream.metadata == metadata {
+                continue;
+            }
+            stream.metadata = metadata.clone();
+            self.events.emit(crate::ws::Event::StreamMetadata {
+                stream_id: id.into(),
+                metadata: metadata.clone(),
+            });
+        }
+        true
+    }
+
     /// Mark a source as awaiting a reopen, with operator-visible retry context.
     pub fn set_stream_recovering(&self, stream_id: &str, attempt: u32, retry_in_ms: u64) {
         let mut streams = self.streams.write();
@@ -1424,6 +1495,8 @@ impl ServerState {
         let codec = codec.into();
         let format = format.into();
         let source = source.into();
+        // A restarted stream may play something else.
+        self.forget_stream_metadata(&id);
         let mut streams = self.streams.write();
         streams
             .entry(id.clone())
@@ -1462,6 +1535,7 @@ impl ServerState {
                     silence_on_idle,
                     status: StreamStatus::Idle,
                     recovery: None,
+                    metadata: None,
                     eq_bands,
                     eq_enabled,
                 }
@@ -1469,6 +1543,7 @@ impl ServerState {
     }
 
     pub fn unregister_stream(&self, id: &str) {
+        self.forget_stream_metadata(id);
         self.streams.write().remove(id);
     }
 
@@ -1523,6 +1598,39 @@ impl ServerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn song(title: &str) -> Option<StreamMetadata> {
+        Some(StreamMetadata {
+            title: Some(title.into()),
+            artist: None,
+            album: None,
+            artwork_url: None,
+            duration_ms: None,
+            position_ms: None,
+            position_updated_at: None,
+        })
+    }
+
+    #[test]
+    fn metadata_does_not_survive_a_stream_restart() {
+        let state = ServerState::new(Arc::new(EventBus::new()), None, vec![], vec![]);
+        let register = |id: &str| {
+            state.register_stream(id, None, "pcm", "", "-", 200, false, 10, false, None, false)
+        };
+        let title = |id: &str| {
+            let streams = state.all_streams();
+            let stream = streams.into_iter().find(|s| s.id == id).unwrap();
+            stream.metadata.and_then(|m| m.title)
+        };
+        register("radio");
+        register("meta");
+        state.follow_stream_metadata("meta", "radio");
+        assert!(state.set_stream_metadata("radio", song("Old song")));
+        assert_eq!(title("meta").as_deref(), Some("Old song"));
+
+        register("radio");
+        assert_eq!((title("radio"), title("meta")), (None, None));
+    }
     use std::sync::{Arc, Mutex};
 
     fn state() -> Arc<ServerState> {
