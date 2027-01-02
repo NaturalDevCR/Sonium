@@ -49,7 +49,39 @@ No authentication by default.  Token-based auth is planned for Fase 10.
 ]
 ```
 
-`status` is one of `"playing"`, `"idle"`, `"error"`.
+`status` is one of `"playing"`, `"idle"`, `"recovering"`, `"error"`.
+`metadata` is present when the current song is known (see below).
+
+#### `PUT /api/streams/{id}/metadata`
+
+Publish what a stream is playing. Requires the `operator` or `admin` role. The
+web UI and the Home Assistant media players show it.
+
+```json
+{
+  "title":       "So What",
+  "artist":      "Miles Davis",
+  "album":       "Kind of Blue",
+  "artwork_url": "https://example.com/kind-of-blue.jpg",
+  "duration_ms": 562000,
+  "position_ms": 1500
+}
+```
+
+Every field is optional and each request replaces everything sent before, so
+include all known fields. Texts are limited to 512 characters; `artwork_url`
+must be an `http(s)://` URL that browsers on your network can open.
+`position_ms` is the position at the time of the request: publish it again after
+a seek, a pause or a resume.
+
+The server answers `204`, `400` for invalid values or `404` for an unknown stream,
+and adds `position_updated_at` to what it returns. Metadata is kept in memory
+only, and it is cleared when the server or the stream restarts. Publish to the
+real source: a `meta://` stream shows the metadata of its active source.
+
+#### `DELETE /api/streams/{id}/metadata`
+
+Clear it, for example when playback ends. Returns `204`.
 
 ---
 
@@ -140,6 +172,8 @@ Returns `201 Created` with:
 { "id": "3f2a…" }
 ```
 
+An empty name returns `400`, an unknown stream `404`.
+
 #### `DELETE /api/groups/{id}`
 
 Delete a group.  The built-in `"default"` group cannot be deleted.
@@ -164,6 +198,10 @@ Connect to `ws://<server>:1711/api/events` to receive real-time push
 notifications whenever state changes.  The web UI uses this endpoint to update
 without polling.
 
+Events are not repeated, so load the current state again after every
+reconnection. The server closes the connection of a client that falls too far
+behind, for the same reason.
+
 Events are newline-delimited JSON objects with a `type` discriminant:
 
 ### Client events
@@ -187,7 +225,9 @@ Events are newline-delimited JSON objects with a `type` discriminant:
 ### Stream events
 
 ```json
-{ "type": "stream_status", "stream_id": "default", "status": "playing" }
+{ "type": "stream_status",   "stream_id": "default", "status": "playing" }
+{ "type": "stream_metadata", "stream_id": "default", "metadata": { "title": "So What", "artist": "Miles Davis" } }
+{ "type": "stream_metadata", "stream_id": "default", "metadata": null }
 ```
 
 ### Heartbeat
@@ -217,17 +257,15 @@ The TXT record includes `version=<server-version>`.
 
 ## Subnet scanner
 
-For cross-subnet discovery, the server can scan CIDR ranges specified in
-`server.toml` under `[server.discovery]`:
+mDNS does not cross subnets or VLANs. `GET /api/discover/scan` looks for hosts
+that accept TCP connections on the audio port instead:
 
-```toml
-[server.discovery]
-subnets = ["10.0.1.0/24", "10.0.2.0/24"]
+```
+GET /api/discover/scan?cidr=10.0.1.0/24&port=1710
 ```
 
-The scanner probes each host on the Sonium control port (`1711`) with a
-concurrent TCP connect, then records responding hosts as `DiscoveredServer`
-entries.  A `/16` CIDR (65 536 hosts) is the maximum supported range.
+Returns `200 OK` with the hosts that answered. A `/16` (65 534 hosts) is the
+largest range; a larger or malformed one returns `400`.
 
 ## One-shot media (announcements / TTS / URLs)
 

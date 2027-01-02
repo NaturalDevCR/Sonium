@@ -31,6 +31,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tracing::warn;
+
 const STALE_TIMEOUT_SECS: u64 = 60;
 
 // ── Kalman filter ────────────────────────────────────────────────────────────
@@ -52,7 +54,18 @@ struct KalmanClock {
     p: [[f64; 2]; 2],
     last_update: Option<Instant>,
     count: usize,
+    /// Outlier measurement that a possible clock step started from, and how
+    /// many consecutive rejected samples have agreed with it.
+    step_candidate: Option<(f64, u32)>,
 }
+
+/// Samples further than this from the prediction are treated as outliers.
+const OUTLIER_US: f64 = 100_000.0;
+/// Outliers within this distance of each other describe the same clock step.
+const STEP_AGREEMENT_US: f64 = 20_000.0;
+/// Consecutive agreeing outliers needed to accept a step.  UDP probes feed the
+/// filter twice, so this is eight TCP or four UDP measurements.
+const STEP_CONFIRMATIONS: u32 = 8;
 
 impl KalmanClock {
     fn new() -> Self {
@@ -63,6 +76,7 @@ impl KalmanClock {
             p: [[1e12, 0.0], [0.0, 1e6]],
             last_update: None,
             count: 0,
+            step_candidate: None,
         }
     }
 
@@ -94,13 +108,36 @@ impl KalmanClock {
         // After a few samples the filter is stable; reject measurements that
         // differ from the prediction by more than 100 ms.
         let innovation = measured_offset_us - pred_offset;
-        if self.count > 20 && innovation.abs() > 100_000.0 {
+        if self.count > 20 && innovation.abs() > OUTLIER_US {
+            // Several outliers in a row that agree with each other are not
+            // spikes: one of the two clocks was stepped (NTP correction,
+            // suspend, server moved).  Start over from the new offset.
+            let agreeing = match self.step_candidate {
+                Some((first, n)) if (measured_offset_us - first).abs() < STEP_AGREEMENT_US => n + 1,
+                _ => 1,
+            };
+            if agreeing >= STEP_CONFIRMATIONS {
+                warn!(
+                    from_ms = (self.offset / 1_000.0) as i64,
+                    to_ms = (measured_offset_us / 1_000.0) as i64,
+                    "Clock step detected; resynchronising"
+                );
+                *self = Self::new();
+                return self.update(measured_offset_us);
+            }
+            let first = match self.step_candidate {
+                Some((first, _)) if agreeing > 1 => first,
+                _ => measured_offset_us,
+            };
+            self.step_candidate = Some((first, agreeing));
+
             // Spike: advance covariance but skip the measurement update.
             self.offset = pred_offset;
             self.drift = pred_drift;
             self.p = [[pp00, pp01], [pp10, pp11]];
             return self.offset;
         }
+        self.step_candidate = None;
 
         // ── Update step (H = [1, 0], R = measurement noise) ─────────────────
         // Use tighter R for UDP probes (called with is_udp=true elsewhere), but
@@ -430,5 +467,52 @@ mod tests {
         assert_eq!(tp.group_offset_us(), 50_000);
         tp.set_group_offset(-100_000);
         assert_eq!(tp.group_offset_us(), -50_000);
+    }
+
+    /// An NTP step or a server restart moves the offset for good: the filter
+    /// must follow it instead of rejecting every later sample.
+    #[test]
+    fn persistent_clock_step_is_adopted() {
+        let tp = TimeProvider::new();
+        for _ in 0..60 {
+            tp.update(0, 10_000, 5_000);
+        }
+        for _ in 0..20 {
+            tp.update(0, 10_000, 5_005_000); // server now 5 s ahead
+        }
+        let off = tp.offset_us();
+        assert!(
+            (off - 5_000_000).abs() < 1_000,
+            "clock step not adopted, got {off}"
+        );
+    }
+
+    /// Isolated or inconsistent spikes must not move the estimate.
+    #[test]
+    fn inconsistent_spikes_are_ignored() {
+        let tp = TimeProvider::new();
+        for _ in 0..60 {
+            tp.update(0, 10_000, 5_000);
+        }
+        for i in 1..=30 {
+            tp.update(0, 10_000, 5_000 + i * 150_000);
+        }
+        assert!(tp.offset_us().abs() < 1_000, "got {}", tp.offset_us());
+    }
+
+    /// A good sample between spikes restarts the count.
+    #[test]
+    fn interleaved_good_samples_prevent_a_step() {
+        let tp = TimeProvider::new();
+        for _ in 0..60 {
+            tp.update(0, 10_000, 5_000);
+        }
+        for _ in 0..10 {
+            for _ in 0..3 {
+                tp.update(0, 10_000, 505_000);
+            }
+            tp.update(0, 10_000, 5_000);
+        }
+        assert!(tp.offset_us().abs() < 1_000, "got {}", tp.offset_us());
     }
 }

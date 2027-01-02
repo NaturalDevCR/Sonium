@@ -1,13 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from 'vue';
+import { computed } from 'vue';
 import { useServerStore } from '@/stores/server';
-import { syncStateFromHealth, type SyncState } from '@/lib/api';
+import { clientLabel, syncStateFromHealth, type SyncState } from '@/lib/api';
 import SyncIndicator from '@/components/SyncIndicator.vue';
 
 const store = useServerStore();
-
-onMounted(() => store.init());
-onUnmounted(() => store.stopLiveUpdates());
 
 type Status = 'good' | 'fair' | 'poor' | 'unknown';
 
@@ -144,7 +141,7 @@ function fmtUs(us: number): string {
                       syncHealth[client.id]?.status === 'poor' ? 'bg-rose-400 shadow-[0_0_8px_rgba(244,63,94,0.5)]' :
                       'bg-slate-600'"
             ></span>
-            <span class="text-sm font-medium text-white">{{ client.hostname }}</span>
+            <span class="text-sm font-medium text-white">{{ clientLabel(client) }}</span>
             <span class="text-[10px] text-slate-600 uppercase tracking-wider">{{ syncHealth[client.id]?.state ?? 'unknown' }}</span>
           </div>
           <SyncIndicator :status="syncHealth[client.id]?.status ?? 'unknown'" :issue-count="0" :total-count="1" />

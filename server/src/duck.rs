@@ -30,7 +30,7 @@ use sonium_protocol::{
 };
 
 use crate::broadcaster::{self, AudioFrame, Broadcaster, BroadcasterRegistry};
-use crate::streamreader::Pacer;
+use crate::streamreader::{drain_tail, Pacer};
 
 /// Give up if the URL produces no audio at all for this long.
 const FIRST_AUDIO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -39,6 +39,10 @@ const PRIME_CHUNKS: u32 = 3;
 /// Keep the mixed streams registered this long after the clients were
 /// released, so every session can finish its seamless switch back.
 const LINGER: Duration = Duration::from_secs(5);
+
+/// Announcement audio decoded ahead of playback. ffmpeg waits beyond that, so
+/// a long or endless URL does not pile up in memory.
+const MAX_PENDING_MS: f64 = 2_000.0;
 
 /// Ducking envelope parameters.
 #[derive(Debug, Clone, Copy)]
@@ -201,7 +205,10 @@ async fn run(
             }
         };
         let stream_id = format!("{id}-{index}");
-        let bc = Arc::new(Broadcaster::new(&stream_id, plan.base.buffer_ms));
+        let bc = Arc::new(Broadcaster::with_buffer(
+            &stream_id,
+            plan.base.buffer.clone(),
+        ));
         bc.set_codec_header(plan.header.clone());
         broadcaster::register(&registry, bc.clone());
 
@@ -215,10 +222,12 @@ async fn run(
         primed.push(primed_rx);
         let mixer = Mixer {
             base_rx: plan.base.subscribe(),
-            decoder: plan.decoder,
+            base: plan.base.clone(),
+            base_header: Some(plan.header),
+            decoder: Some(plan.decoder),
             encoder: plan.encoder,
             fmt: plan.fmt,
-            buffer_ms: plan.base.buffer_ms,
+            buffer_ms: plan.base.buffer.ms(),
             params,
             out: bc,
             stream_id,
@@ -267,6 +276,9 @@ async fn open_audio(
             "error",
             "-protocol_whitelist",
             "http,https,tcp,tls,crypto",
+            // Give up on a server that stops sending, in microseconds.
+            "-rw_timeout",
+            "10000000",
             "-i",
             url,
             "-vn",
@@ -288,7 +300,7 @@ async fn open_audio(
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("ffmpeg has no stdout"))?;
-    let mut stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(drain_tail(child.stderr.take(), 4096));
 
     let (tx, mut rx) = mpsc::channel::<Vec<i16>>(64);
     tokio::spawn(async move {
@@ -310,8 +322,10 @@ async fn open_audio(
                 carry = bytes.pop();
             }
             let pcm: Vec<i16> = bytes
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
                 .collect();
             if tx.send(pcm).await.is_err() {
                 break; // mixer finished or stopped
@@ -322,10 +336,7 @@ async fn open_audio(
     match tokio::time::timeout(FIRST_AUDIO_TIMEOUT, rx.recv()).await {
         Ok(Some(first)) => Ok((first, rx)),
         Ok(None) => {
-            let mut msg = Vec::new();
-            if let Some(ref mut e) = stderr {
-                let _ = AsyncReadExt::take(e, 4096).read_to_end(&mut msg).await;
-            }
+            let msg = stderr_task.await.unwrap_or_default();
             let msg = String::from_utf8_lossy(&msg);
             anyhow::bail!("no audio decoded: {}", msg.trim())
         }
@@ -355,6 +366,7 @@ struct DuckMix {
     gain: f32,
     phase: Phase,
     pending: VecDeque<i16>,
+    max_pending: usize,
     audio_done: bool,
 }
 
@@ -370,6 +382,7 @@ impl DuckMix {
             gain: 1.0,
             phase: Phase::Waiting,
             pending: first.into(),
+            max_pending: fmt.frames_for_ms(MAX_PENDING_MS) * usize::from(fmt.channels.max(1)),
             audio_done: false,
         }
     }
@@ -382,6 +395,10 @@ impl DuckMix {
 
     fn push_audio(&mut self, block: Vec<i16>) {
         self.pending.extend(block);
+    }
+
+    fn wants_audio(&self) -> bool {
+        self.pending.len() < self.max_pending
     }
 
     fn finish_audio(&mut self) {
@@ -401,7 +418,7 @@ impl DuckMix {
                     }
                 }
                 Phase::Play => {
-                    if self.audio_done && self.pending.is_empty() {
+                    if self.audio_done && self.pending.len() < self.channels {
                         self.phase = Phase::Release;
                     }
                 }
@@ -413,7 +430,8 @@ impl DuckMix {
                     }
                 }
             }
-            let play = self.phase == Phase::Play;
+            // Whole frames only: taking half of one would swap left and right.
+            let play = self.phase == Phase::Play && self.pending.len() >= self.channels;
             for sample in frame.iter_mut() {
                 let voice = if play {
                     f32::from(self.pending.pop_front().unwrap_or(0))
@@ -433,7 +451,11 @@ impl DuckMix {
 
 struct Mixer {
     base_rx: broadcast::Receiver<AudioFrame>,
-    decoder: Box<dyn Decoder + Send>,
+    base: Arc<Broadcaster>,
+    /// Codec header that `decoder` was made for.
+    base_header: Option<Bytes>,
+    /// `None` once the music comes in a format that cannot be mixed.
+    decoder: Option<Box<dyn Decoder + Send>>,
     encoder: Box<dyn Encoder + Send>,
     fmt: SampleFormat,
     buffer_ms: u32,
@@ -450,10 +472,13 @@ impl Mixer {
         let mut mix = DuckMix::new(self.fmt, self.params, first);
         let mut enc_buf = Vec::new();
         let mut published = 0u32;
-        // Self-clock used only if the music stream stops mid-announcement.
+        // Own clock for when the music stream delivers nothing: it stopped
+        // mid-announcement, or its source is paused without having gone idle.
         let mut chunk_samples = self.fmt.frames_for_ms(20.0) * mix.channels;
         let mut pacer = Pacer::new(20, self.buffer_ms);
         let mut synced = false;
+        let mut self_clocked = false;
+        let mut last_ts = i64::MIN;
 
         loop {
             if self.go.load(Ordering::Acquire) {
@@ -463,7 +488,7 @@ impl Mixer {
                     break;
                 }
             }
-            loop {
+            while mix.wants_audio() {
                 match audio_rx.try_recv() {
                     Ok(block) => mix.push_audio(block),
                     Err(mpsc::error::TryRecvError::Empty) => break,
@@ -475,10 +500,15 @@ impl Mixer {
             }
 
             let (slot_ts, wait) = pacer.time_until_slot();
-            let stall = Duration::from_millis(u64::from(self.buffer_ms / 2).max(60));
+            // Once the music is known to have stopped, keep time without it.
+            let stall = if self_clocked {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(u64::from(self.buffer_ms / 2).max(120))
+            };
             let (ts, mut pcm) = tokio::select! {
                 biased;
-                frame = self.base_rx.recv() => match frame {
+                frame = self.base_rx.recv(), if self.decoder.is_some() => match frame {
                     Ok(frame) => match self.decode(&frame.wire_bytes) {
                         Some((ts, pcm)) => {
                             if !synced || pcm.len() != chunk_samples {
@@ -487,6 +517,12 @@ impl Mixer {
                                     / u64::from(self.fmt.rate.max(1));
                                 pacer = Pacer::new(ms.max(1) as u32, self.buffer_ms);
                                 synced = true;
+                            }
+                            self_clocked = false;
+                            // The music is back, but this part of the timeline
+                            // has already been sent. A large step is the clock.
+                            if ts <= last_ts && last_ts - ts < 2_000_000 {
+                                continue;
                             }
                             pacer.advance(ts);
                             (ts, pcm)
@@ -497,11 +533,13 @@ impl Mixer {
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 // The music stopped: keep the announcement going on its own clock.
-                _ = tokio::time::sleep(wait + stall), if synced => {
+                _ = tokio::time::sleep(wait + stall) => {
+                    self_clocked = true;
                     pacer.advance(slot_ts);
                     (slot_ts, vec![0i16; chunk_samples])
                 }
             };
+            last_ts = ts;
 
             mix.process(&mut pcm);
             enc_buf.clear();
@@ -527,9 +565,20 @@ impl Mixer {
 
     /// Timestamp and PCM of an encoded music chunk.
     fn decode(&mut self, wire: &[u8]) -> Option<(i64, Vec<i16>)> {
+        // A meta stream changes codec when it moves on to another source.
+        let header = self.base.codec_header();
+        if header != self.base_header {
+            self.decoder = header
+                .as_ref()
+                .and_then(|header| CodecHeader::decode(header.get(HEADER_SIZE..)?).ok())
+                .and_then(|ch| make_decoder(&ch.codec, &ch.header_data).ok())
+                .filter(|decoder| decoder.sample_format() == self.fmt);
+            self.base_header = header;
+        }
+        let decoder = self.decoder.as_mut()?;
         let chunk = WireChunk::decode(wire.get(HEADER_SIZE..)?).ok()?;
         let mut pcm = Vec::new();
-        if self.decoder.decode(&chunk.data, &mut pcm).is_err() || pcm.is_empty() {
+        if decoder.decode(&chunk.data, &mut pcm).is_err() || pcm.is_empty() {
             return None;
         }
         Some((chunk.timestamp.to_micros(), pcm))
@@ -589,5 +638,123 @@ mod tests {
         let mut music = vec![i16::MAX; 32];
         mix.process(&mut music);
         assert!(music.iter().all(|s| *s == i16::MAX));
+    }
+
+    #[test]
+    fn a_voice_gap_does_not_swap_left_and_right() {
+        let stereo = SampleFormat::new(8_000, 16, 2);
+        let mut mix = DuckMix::new(stereo, params(), vec![100, -100, 100]);
+        mix.start();
+        mix.phase = Phase::Play;
+        mix.process(&mut [0; 8]);
+        mix.push_audio(vec![-100, 100, -100]);
+        let mut out = vec![0; 4];
+        mix.process(&mut out);
+        assert_eq!(out, [100, -100, 100, -100]);
+    }
+
+    #[test]
+    fn announcement_audio_is_buffered_up_to_a_limit() {
+        let mut mix = DuckMix::new(fmt(), params(), vec![]);
+        assert!(mix.wants_audio());
+        mix.push_audio(vec![0; 16_000]);
+        assert!(!mix.wants_audio());
+    }
+
+    /// A mixer over PCM music, already switched to, and what it sends.
+    fn playing_mixer() -> (Mixer, Arc<Broadcaster>, broadcast::Receiver<AudioFrame>) {
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let music = Arc::new(Broadcaster::new("music", 400));
+        let out = Arc::new(Broadcaster::new("mix", 400));
+        let out_rx = out.subscribe();
+        let encoder = make_encoder("pcm", fmt()).unwrap();
+        state
+            .try_client_connected(
+                "a",
+                "a",
+                "Sonium",
+                "linux",
+                "x",
+                "127.0.0.1:1".parse().unwrap(),
+                4,
+            )
+            .unwrap();
+        state.begin_media_routed(
+            MediaSession {
+                id: "m".into(),
+                url: String::new(),
+                client_ids: vec!["a".into()],
+                volume: None,
+                mode: AnnouncementMode::Duck,
+                started_at: chrono::Utc::now(),
+            },
+            vec![("a".into(), "mix".into())],
+            vec![],
+        );
+        let mixer = Mixer {
+            base_rx: music.subscribe(),
+            base: music.clone(),
+            base_header: None,
+            decoder: Some(make_decoder("pcm", &encoder.codec_header()).unwrap()),
+            encoder,
+            fmt: fmt(),
+            buffer_ms: 400,
+            params: params(),
+            out,
+            stream_id: "mix".into(),
+            state,
+            go: Arc::new(AtomicBool::new(true)),
+            primed: None,
+        };
+        (mixer, music, out_rx)
+    }
+
+    /// A paused source stays "playing" until its idle timeout, if it has one.
+    #[tokio::test]
+    async fn announcement_plays_in_real_time_while_the_music_is_silent() {
+        let (mixer, _music, mut out_rx) = playing_mixer();
+        let (_audio_tx, audio_rx) = mpsc::channel(1);
+        let task = tokio::spawn(mixer.run(vec![500; 16_000], audio_rx));
+
+        let started = tokio::time::Instant::now();
+        let mut chunks = 0;
+        while started.elapsed() < Duration::from_millis(1_200) {
+            let next = tokio::time::timeout(Duration::from_millis(600), out_rx.recv());
+            next.await.expect("the announcement never played").unwrap();
+            chunks += 1;
+        }
+        task.abort();
+        // 20 ms chunks, catching up after the initial wait for the music.
+        assert!((35..=65).contains(&chunks), "{chunks} chunks in 1.2 s");
+    }
+
+    /// The music may come from a meta stream that moves on to another source.
+    #[tokio::test]
+    async fn announcement_survives_music_that_changes_format() {
+        let (mixer, music, mut out_rx) = playing_mixer();
+        let (audio_tx, audio_rx) = mpsc::channel(1);
+        drop(audio_tx);
+        let other = make_encoder("pcm", SampleFormat::new(44_100, 16, 2)).unwrap();
+        music.set_codec_header(Bytes::from(
+            Message::CodecHeader(CodecHeader::new("pcm", other.codec_header())).encode(),
+        ));
+        // 200 ms of announcement over music that keeps arriving.
+        let mixer = tokio::spawn(mixer.run(vec![500; 1_600], audio_rx));
+        let player = tokio::spawn(async move {
+            for n in 0i64..1_000 {
+                let chunk = WireChunk::new(Timestamp::from_micros(n * 10_000), vec![0; 1_764]);
+                music.publish(Bytes::from(Message::WireChunk(chunk).encode()));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let finished = tokio::time::timeout(Duration::from_secs(3), mixer).await;
+        player.abort();
+        finished.expect("the announcement never ended").unwrap();
+        assert!(out_rx.try_recv().is_ok(), "nothing was played");
     }
 }

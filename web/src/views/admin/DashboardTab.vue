@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted } from 'vue';
 import { useServerStore } from '@/stores/server';
+import { clientLabel } from '@/lib/api';
 import StreamBadge from '@/components/StreamBadge.vue';
 
 const store = useServerStore();
@@ -85,7 +86,7 @@ function fmtUptime(s: number) {
             <div class="flex items-center gap-3 min-w-0">
               <span class="status-dot shrink-0" :class="c.status === 'connected' ? 'online' : 'offline'"></span>
               <div class="min-w-0">
-                <p class="text-sm font-medium text-white truncate">{{ c.hostname }}</p>
+                <p class="text-sm font-medium text-white truncate">{{ clientLabel(c) }}</p>
                 <p class="text-[11px] text-slate-500">{{ c.os }} · {{ c.remote_addr }}</p>
               </div>
             </div>

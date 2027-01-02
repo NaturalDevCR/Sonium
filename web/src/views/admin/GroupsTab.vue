@@ -2,7 +2,7 @@
 import { ref, computed, onMounted } from 'vue';
 import { useServerStore } from '@/stores/server';
 import { useAuthStore }   from '@/stores/auth';
-import { api }            from '@/lib/api';
+import { api, clientLabel } from '@/lib/api';
 import type { EqBand }    from '@/lib/api';
 import StreamBadge        from '@/components/StreamBadge.vue';
 import VolumeControl      from '@/components/VolumeControl.vue';
@@ -254,7 +254,7 @@ const ungroupedClients = computed(() =>
               :style="{ background: c.status === 'connected' ? 'var(--green)' : 'var(--text-muted)' }"
             ></span>
             <p class="font-medium truncate" style="font-size: 13px; color: var(--text-primary);">
-              {{ c.hostname }}
+              {{ clientLabel(c) }}
             </p>
             <span style="font-size: 11px; color: var(--text-muted);" class="hidden sm:inline">{{ c.os }}</span>
           </div>
@@ -289,7 +289,7 @@ const ungroupedClients = computed(() =>
         >
           <div class="flex items-center gap-2 min-w-0">
             <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--text-muted);"></span>
-            <p class="text-sm truncate" style="color: var(--text-primary);">{{ c.hostname }}</p>
+            <p class="text-sm truncate" style="color: var(--text-primary);">{{ clientLabel(c) }}</p>
           </div>
           <select
             v-if="store.groups.length > 0"

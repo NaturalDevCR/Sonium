@@ -30,8 +30,8 @@ impl Default for PcmDecoder {
 impl Decoder for PcmDecoder {
     fn decode(&mut self, input: &[u8], output: &mut Vec<i16>) -> Result<()> {
         output.reserve(input.len() / 2);
-        for chunk in input.chunks_exact(2) {
-            output.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+        for chunk in input.as_chunks::<2>().0 {
+            output.push(i16::from_le_bytes(*chunk));
         }
         Ok(())
     }

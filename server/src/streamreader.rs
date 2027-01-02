@@ -131,6 +131,7 @@ pub async fn run(
             idle_timeout,
             silence_on_idle,
             chunk_ms,
+            reopen_cancel,
         )
         .await
     } else {
@@ -276,6 +277,7 @@ async fn run_meta(
         frame: crate::broadcaster::AudioFrame,
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Tagged>(1024);
+    let mut sources: Vec<Option<Arc<Broadcaster>>> = vec![None; source_ids.len()];
 
     for (idx, source_id) in source_ids.iter().enumerate() {
         // Wait up to 5 s for each source broadcaster to register.
@@ -296,6 +298,8 @@ async fn run_meta(
                 }
             }
         };
+
+        sources[idx] = Some(source_bc.clone());
 
         // Borrow codec header from the first (highest-priority) source.
         if idx == 0 {
@@ -336,31 +340,64 @@ async fn run_meta(
     // "Active" threshold: a source is considered live if it sent a frame
     // within idle_timeout_ms (default 3 s).
     let active_threshold = Duration::from_millis(stream.idle_timeout_ms.unwrap_or(3_000) as u64);
-    let mut last_seen: Vec<tokio::time::Instant> = {
-        let long_ago = tokio::time::Instant::now()
-            .checked_sub(Duration::from_secs(3600))
-            .unwrap_or_else(tokio::time::Instant::now);
-        vec![long_ago; source_ids.len()]
-    };
-    let mut is_playing = false;
+    let mut last_seen: Vec<Option<tokio::time::Instant>> = vec![None; source_ids.len()];
+    let mut status = StreamStatus::Idle;
+    let mut forwarding: Option<usize> = None;
 
-    while let Some(tagged) = rx.recv().await {
+    loop {
+        let tagged = match tokio::time::timeout(active_threshold, rx.recv()).await {
+            Ok(Some(tagged)) => tagged,
+            Ok(None) => break,
+            Err(_) => {
+                if status != StreamStatus::Idle {
+                    info!(meta = %stream.id, "No source is sending audio; stream idle");
+                    status = StreamStatus::Idle;
+                    state.set_stream_status(&stream.id, status.clone());
+                }
+                continue;
+            }
+        };
         let now = tokio::time::Instant::now();
-        last_seen[tagged.idx] = now;
+        last_seen[tagged.idx] = Some(now);
 
-        // Find the highest-priority (lowest index) source that is still "live".
-        let active_idx = last_seen
-            .iter()
-            .enumerate()
-            .find(|(_, t)| now.duration_since(**t) < active_threshold)
-            .map(|(i, _)| i);
+        // The highest-priority (lowest index) source that is playing. An idle
+        // source may still send silence (`silence_on_idle`), which is only
+        // worth forwarding when nothing better is available.
+        let live = |idx: &usize| {
+            last_seen[*idx].is_some_and(|seen| now.duration_since(seen) < active_threshold)
+        };
+        let playing = |idx: &usize| {
+            let status = state.stream_status(&source_ids[*idx]);
+            status.is_none_or(|status| status == StreamStatus::Playing)
+        };
+        let sources_by_priority = 0..source_ids.len();
+        let playing_idx = sources_by_priority.clone().find(|i| live(i) && playing(i));
+        let active_idx = playing_idx.or_else(|| sources_by_priority.clone().find(live));
 
         if active_idx == Some(tagged.idx) {
-            bc.publish(tagged.frame.wire_bytes);
-            if !is_playing {
-                is_playing = true;
-                state.set_stream_status(&stream.id, StreamStatus::Playing);
+            if forwarding != Some(tagged.idx) {
+                forwarding = Some(tagged.idx);
+                state.follow_stream_metadata(&stream.id, &source_ids[tagged.idx]);
+                let header = sources[tagged.idx].as_ref().and_then(|s| s.codec_header());
+                if let Some(header) = header.filter(|h| bc.codec_header().as_ref() != Some(h)) {
+                    // Another codec or format: listeners need its header
+                    // before they can decode the frames that follow.
+                    info!(meta = %stream.id, source = %source_ids[tagged.idx], "Source changed codec");
+                    bc.set_codec_header(header);
+                    state.events().emit(Event::StreamRestarted {
+                        stream_id: stream.id.clone(),
+                    });
+                }
             }
+            let source_status = match playing_idx {
+                Some(_) => StreamStatus::Playing,
+                None => StreamStatus::Idle,
+            };
+            if status != source_status {
+                status = source_status;
+                state.set_stream_status(&stream.id, status.clone());
+            }
+            bc.publish(tagged.frame.wire_bytes);
         }
     }
 
@@ -430,27 +467,55 @@ async fn run_tcp(
     idle_timeout: Option<Duration>,
     silence_on_idle: bool,
     chunk_ms: u32,
+    cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     match tcp.mode {
         TcpMode::Connect => {
-            info!(stream = stream_id, addr = %tcp.addr, "Connecting to TCP source");
-            let socket = TcpStream::connect(&tcp.addr)
-                .await
-                .map_err(|e| anyhow::anyhow!("[{stream_id}] connect {}: {e}", tcp.addr))?;
-            let _ = run_reader(
-                socket,
-                encoder,
-                bc,
-                pcm_buf,
-                enc_buf,
-                stream_id,
-                state,
-                idle_timeout,
-                silence_on_idle,
-                chunk_ms,
-            )
-            .await;
-            Ok(())
+            let mut attempt = 0u32;
+            loop {
+                info!(stream = stream_id, addr = %tcp.addr, "Connecting to TCP source");
+                let connect = TcpStream::connect(&tcp.addr);
+                match tokio::time::timeout(TCP_CONNECT_TIMEOUT, connect).await {
+                    Ok(Ok(socket)) => {
+                        let end = run_reader(
+                            socket,
+                            encoder,
+                            bc.clone(),
+                            pcm_buf,
+                            enc_buf,
+                            stream_id,
+                            state,
+                            idle_timeout,
+                            silence_on_idle,
+                            chunk_ms,
+                        )
+                        .await;
+                        if end.received_frame() {
+                            attempt = 0;
+                        }
+                        match end {
+                            ReaderEnd::Error { error, .. } => {
+                                warn!(stream = stream_id, "TCP source ended: {error}")
+                            }
+                            ReaderEnd::Eof { .. } => {
+                                info!(stream = stream_id, "TCP source disconnected")
+                            }
+                        }
+                    }
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+                        anyhow::bail!("[{stream_id}] connect {}: {error}", tcp.addr);
+                    }
+                    Ok(Err(error)) => {
+                        warn!(stream = stream_id, addr = %tcp.addr, "Cannot connect to TCP source: {error}")
+                    }
+                    Err(_) => {
+                        warn!(stream = stream_id, addr = %tcp.addr, "TCP source connection timed out")
+                    }
+                }
+                if !wait_before_reopen(stream_id, state, &mut attempt, &cancel).await {
+                    return Ok(());
+                }
+            }
         }
         TcpMode::Listen => {
             let listener = TcpListener::bind(&tcp.addr)
@@ -459,7 +524,7 @@ async fn run_tcp(
             info!(stream = stream_id, addr = %tcp.addr, "Listening for TCP source");
 
             loop {
-                let (socket, peer) = listener.accept().await?;
+                let (socket, peer) = accept_retrying("TCP source", || listener.accept()).await;
                 info!(stream = stream_id, %peer, "TCP source connected");
                 if let ReaderEnd::Error { error: e, .. } = run_reader(
                     socket,
@@ -481,6 +546,46 @@ async fn run_tcp(
             }
         }
     }
+}
+
+/// Accept the next connection, riding out transient errors.
+///
+/// `accept` fails when the process runs out of file descriptors or a peer
+/// gives up early. Neither is a reason to stop listening.
+pub(crate) async fn accept_retrying<T, F, Fut>(what: &str, mut accept: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    loop {
+        match accept().await {
+            Ok(accepted) => return accepted,
+            Err(error) => {
+                warn!("Cannot accept {what} connection, retrying: {error}");
+                tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// Read `reader` to its end, keeping only the last `limit` bytes.
+///
+/// A child process whose stderr is closed or left unread dies or blocks once
+/// it has logged enough, so its stderr has to be drained for as long as it runs.
+pub(crate) async fn drain_tail<R: AsyncRead + Unpin>(reader: Option<R>, limit: usize) -> Vec<u8> {
+    let mut tail = Vec::new();
+    let Some(mut reader) = reader else {
+        return tail;
+    };
+    let mut buf = [0u8; 4096];
+    while let Ok(n @ 1..) = reader.read(&mut buf).await {
+        tail.extend_from_slice(&buf[..n]);
+        let excess = tail.len().saturating_sub(limit);
+        tail.drain(..excess);
+    }
+    tail
 }
 
 // ── Pipe (child process) ──────────────────────────────────────────────────
@@ -506,30 +611,42 @@ async fn run_pipe(
     loop {
         info!(stream = stream_id, command = %cmd, args = ?args, restart_count, "Starting external audio source");
 
-        let mut child = Command::new(&cmd)
+        let spawned = Command::new(&cmd)
             .args(&args)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("[{stream_id}] spawn `{cmd}`: {e}"))?;
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                // The command may be installed or its disk mounted later.
+                restart_count = restart_count.saturating_add(1);
+                let delay = pipe_restart_delay(restart_count);
+                warn!(
+                    stream = stream_id,
+                    command = %cmd,
+                    retry_in_ms = delay.as_millis(),
+                    "Cannot start external audio source: {e}"
+                );
+                state.set_stream_recovering(
+                    stream_id,
+                    u32::try_from(restart_count).unwrap_or(u32::MAX),
+                    delay.as_millis() as u64,
+                );
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+        };
 
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("[{stream_id}] no stdout from child"))?;
 
-        // Drain stderr in a background task (bounded to 8 KiB) so it never blocks the child.
-        let stderr_task = {
-            let mut se = child.stderr.take();
-            tokio::spawn(async move {
-                let mut buf = Vec::with_capacity(8192);
-                if let Some(ref mut reader) = se {
-                    let _ = AsyncReadExt::take(reader, 8192).read_to_end(&mut buf).await;
-                }
-                buf
-            })
-        };
+        // Drain stderr for as long as the child runs, keeping the last 8 KiB.
+        let stderr_task = tokio::spawn(drain_tail(child.stderr.take(), 8192));
 
         let result = run_reader(
             stdout,
@@ -545,35 +662,30 @@ async fn run_pipe(
         )
         .await;
 
-        match child.try_wait() {
-            Ok(Some(status)) if !status.success() => {
-                let stderr_bytes = stderr_task.await.unwrap_or_default();
-                let stderr_str = String::from_utf8_lossy(&stderr_bytes);
-                let tail = stderr_str.trim();
-                if tail.is_empty() {
-                    warn!(stream = stream_id, %status, "External audio source exited");
-                } else {
-                    warn!(stream = stream_id, %status, stderr = %tail, "External audio source exited");
-                }
+        let received_frame = result.received_frame();
+
+        // Output usually ends just before the process does.
+        let exit = tokio::time::timeout(CHILD_EXIT_GRACE, child.wait()).await;
+        if exit.is_err() {
+            info!(
+                stream = stream_id,
+                "Stopping external audio source after input ended"
+            );
+            let _ = child.kill().await;
+        }
+        // A process it left behind may hold stderr open forever.
+        let stderr = tokio::time::timeout(CHILD_EXIT_GRACE, stderr_task).await;
+        match exit {
+            Ok(Ok(status)) if !status.success() => {
+                let stderr = stderr.ok().and_then(Result::ok).unwrap_or_default();
+                let stderr = String::from_utf8_lossy(&stderr);
+                warn!(stream = stream_id, %status, stderr = %stderr.trim(), "External audio source exited");
             }
-            Ok(Some(_status)) => {
-                let _ = stderr_task.await;
-            }
-            Ok(None) => {
-                info!(
-                    stream = stream_id,
-                    "Stopping external audio source after input ended"
-                );
-                let _ = child.kill().await;
-                let _ = stderr_task.await;
-            }
-            Err(e) => {
-                let _ = stderr_task.await;
-                warn!(
-                    stream = stream_id,
-                    "Error checking external audio source: {e}"
-                );
-            }
+            Ok(Err(e)) => warn!(
+                stream = stream_id,
+                "Error checking external audio source: {e}"
+            ),
+            _ => {}
         }
 
         match result {
@@ -592,8 +704,11 @@ async fn run_pipe(
         }
 
         state.set_stream_status(stream_id, StreamStatus::Idle);
+        if received_frame {
+            restart_count = 0;
+        }
         restart_count = restart_count.saturating_add(1);
-        let restart_delay = Duration::from_secs((restart_count * 2).min(30));
+        let restart_delay = pipe_restart_delay(restart_count);
         info!(
             stream = stream_id,
             restart_in_ms = restart_delay.as_millis(),
@@ -601,6 +716,13 @@ async fn run_pipe(
         );
         tokio::time::sleep(restart_delay).await;
     }
+}
+
+/// How long a child process gets to exit, and its output to close, on its own.
+const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
+
+fn pipe_restart_delay(attempt: u64) -> Duration {
+    Duration::from_secs(attempt.saturating_mul(2).min(30))
 }
 
 fn parse_pipe_uri(uri: &str) -> anyhow::Result<(String, Vec<String>)> {
@@ -628,6 +750,7 @@ fn parse_pipe_uri(uri: &str) -> anyhow::Result<(String, Vec<String>)> {
 
 const REOPEN_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(2);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type PathReader = Box<dyn AsyncRead + Send + Unpin>;
 
@@ -722,11 +845,7 @@ async fn run_reopening_reader(
                 }
 
                 match opened.kind {
-                    PathSourceKind::Fifo => {
-                        if !wait_before_reopen(stream_id, state, &mut attempt, &cancel).await {
-                            return Ok(());
-                        }
-                    }
+                    PathSourceKind::Fifo => {}
                     PathSourceKind::Regular(fingerprint) => {
                         if !wait_for_regular_source_change(
                             source,
@@ -740,6 +859,8 @@ async fn run_reopening_reader(
                         {
                             return Ok(());
                         }
+                        // The wait for the change was the back-off.
+                        continue;
                     }
                 }
             }
@@ -776,7 +897,7 @@ async fn wait_before_reopen(
         stream = stream_id,
         attempt = *attempt,
         retry_in_ms = retry.as_millis(),
-        "Waiting to reopen file/FIFO input"
+        "Waiting to reopen audio input"
     );
     tokio::select! {
         _ = tokio::time::sleep(retry) => true,
@@ -960,7 +1081,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
         .unwrap_or_else(tokio::time::Instant::now);
     let mut pcm_filled = 0usize;
     let mut received_frame = false;
-    let mut pacer = Pacer::new(chunk_ms, bc.buffer_ms);
+    let mut pacer = Pacer::new(chunk_ms, bc.buffer.ms());
 
     loop {
         // ── Try to read one frame ─────────────────────────────────────────
@@ -1067,8 +1188,10 @@ async fn run_reader<R: AsyncRead + Unpin>(
 
         // ── Encode and broadcast ──────────────────────────────────────────
         let pcm: Vec<i16> = pcm_buf
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
             .collect();
 
         enc_buf.clear();
@@ -1162,8 +1285,10 @@ pub(crate) async fn read_pcm_frame<R: AsyncReadExt + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sonium_common::config::ServerConfig;
     use std::path::Path;
     use tokio::io::AsyncWriteExt;
+    use tokio::sync::broadcast;
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
 
@@ -1892,5 +2017,317 @@ mod tests {
         assert_eq!(stream.recovery, None);
 
         std::fs::remove_file(source).unwrap();
+    }
+
+    fn test_source(id: &str, source: String) -> StreamSource {
+        let mut stream = ServerConfig::default().streams.remove(0);
+        stream.id = id.into();
+        stream.source = source;
+        stream.codec = "pcm".into();
+        stream.sample_format = sonium_common::SampleFormat::new(8_000, 16, 1);
+        stream.chunk_ms = Some(10);
+        stream
+    }
+
+    fn start(
+        stream: StreamSource,
+    ) -> (
+        broadcast::Receiver<crate::broadcaster::AudioFrame>,
+        Arc<ServerState>,
+        CancellationToken,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let bc = Arc::new(Broadcaster::new(&stream.id, 200));
+        let audio = bc.subscribe();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run(
+            bc,
+            stream,
+            state.clone(),
+            crate::broadcaster::new_registry(),
+            cancel.clone(),
+        ));
+        (audio, state, cancel, task)
+    }
+
+    /// The sender may start after Sonium, and may be restarted at any time.
+    #[tokio::test]
+    async fn tcp_connect_source_retries_until_the_sender_is_back() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+        let (mut audio, _state, cancel, task) = start(test_source("tcp", format!("tcp://{addr}")));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        for _ in 0..2 {
+            let listener = TcpListener::bind(addr).await.unwrap();
+            let (mut sender, _) = timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .expect("the source did not reconnect")
+                .unwrap();
+            sender.write_all(&[1; 160]).await.unwrap();
+            timeout(Duration::from_secs(1), audio.recv())
+                .await
+                .expect("no audio after connecting")
+                .unwrap();
+        }
+
+        cancel.cancel();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .expect("cancelling must stop the retries")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// ffmpeg, librespot and others log to stderr for as long as they run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_source_survives_a_child_that_logs_a_lot() {
+        use std::os::unix::fs::PermissionsExt;
+        let script = std::env::temp_dir().join(format!("sonium-noisy-{}", uuid::Uuid::new_v4()));
+        // Log far more than any pipe buffer holds, then produce one frame.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nhead -c 300000 /dev/zero >&2 || exit 9\nhead -c 160 /dev/zero\nsleep 5\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (mut audio, _state, _cancel, task) =
+            start(test_source("noisy", format!("pipe://{}", script.display())));
+        let frame = timeout(Duration::from_millis(1_500), audio.recv()).await;
+        task.abort();
+        let _ = std::fs::remove_file(&script);
+        frame.expect("the child died or blocked").unwrap();
+    }
+
+    /// Falling back to a source with another codec must reach the decoders.
+    #[tokio::test]
+    async fn meta_failover_announces_the_codec_of_the_new_source() {
+        let registry = crate::broadcaster::new_registry();
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let primary = Arc::new(Broadcaster::new("primary", 200));
+        primary.set_codec_header(Bytes::from_static(b"opus"));
+        let backup = Arc::new(Broadcaster::new("backup", 200));
+        backup.set_codec_header(Bytes::from_static(b"flac"));
+        for bc in [&primary, &backup] {
+            crate::broadcaster::register(&registry, bc.clone());
+        }
+        let meta = Arc::new(Broadcaster::new("meta", 200));
+        let mut events = state.events().subscribe();
+        let task = tokio::spawn(run_meta(
+            test_source("meta", "meta://primary/backup".into()),
+            meta.clone(),
+            state.clone(),
+            registry,
+        ));
+        while backup.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(meta.codec_header().unwrap(), "opus");
+
+        backup.publish(Bytes::from_static(b"frame"));
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(Event::StreamRestarted { stream_id }) = events.recv().await {
+                    assert_eq!(stream_id, "meta");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("sessions were not told to fetch the new header");
+        assert_eq!(meta.codec_header().unwrap(), "flac");
+        task.abort();
+    }
+
+    /// Whoever listens to a meta stream sees the song of the source on air.
+    #[tokio::test]
+    async fn meta_stream_shows_the_metadata_of_its_active_source() {
+        let registry = crate::broadcaster::new_registry();
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let song = |title: &str| sonium_control::metadata::StreamMetadata {
+            title: Some(title.into()),
+            artist: None,
+            album: None,
+            artwork_url: None,
+            duration_ms: None,
+            position_ms: None,
+            position_updated_at: None,
+        };
+        let mut sources = Vec::new();
+        for id in ["spotify", "radio", "meta"] {
+            state.register_stream(id, None, "pcm", "", "-", 200, false, 10, false, None, false);
+            let bc = Arc::new(Broadcaster::new(id, 200));
+            bc.set_codec_header(Bytes::from_static(b"pcm"));
+            crate::broadcaster::register(&registry, bc.clone());
+            sources.push(bc);
+        }
+        state.set_stream_metadata("spotify", Some(song("So What")));
+        state.set_stream_metadata("radio", Some(song("News")));
+
+        let mut events = state.events().subscribe();
+        let task = tokio::spawn(run_meta(
+            test_source("meta", "meta://spotify/radio".into()),
+            sources[2].clone(),
+            state.clone(),
+            registry,
+        ));
+        while sources[1].receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut next_title = async || {
+            timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Ok(Event::StreamMetadata {
+                        stream_id,
+                        metadata,
+                    }) = events.recv().await
+                    {
+                        if stream_id == "meta" {
+                            return metadata.and_then(|m| m.title);
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the meta stream did not change its metadata")
+        };
+
+        sources[1].publish(Bytes::from_static(b"frame"));
+        assert_eq!(next_title().await.as_deref(), Some("News"));
+        state.set_stream_metadata("radio", Some(song("Weather")));
+        assert_eq!(next_title().await.as_deref(), Some("Weather"));
+        sources[0].publish(Bytes::from_static(b"frame"));
+        assert_eq!(next_title().await.as_deref(), Some("So What"));
+        task.abort();
+    }
+
+    async fn next_status(
+        events: &mut tokio::sync::broadcast::Receiver<Event>,
+        id: &str,
+    ) -> StreamStatus {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match events.recv().await {
+                    Ok(Event::StreamStatus {
+                        stream_id, status, ..
+                    }) if stream_id == id => return status,
+                    Ok(_) => {}
+                    Err(e) => panic!("event bus: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("no status change")
+    }
+
+    /// `silence_on_idle` keeps a source sending, which must not hold on to a
+    /// meta stream while another source has something to play.
+    #[tokio::test]
+    async fn meta_prefers_a_playing_source_over_the_silence_of_an_idle_one() {
+        let registry = crate::broadcaster::new_registry();
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let mut sources = Vec::new();
+        for id in ["spotify", "radio", "meta"] {
+            state.register_stream(id, None, "pcm", "", "-", 200, false, 10, false, None, false);
+            let bc = Arc::new(Broadcaster::new(id, 200));
+            bc.set_codec_header(Bytes::from_static(b"pcm"));
+            crate::broadcaster::register(&registry, bc.clone());
+            sources.push(bc);
+        }
+        let mut stream = test_source("meta", "meta://spotify/radio".into());
+        stream.idle_timeout_ms = Some(300);
+        let mut audio = sources[2].subscribe();
+        let mut events = state.events().subscribe();
+        let task = tokio::spawn(run_meta(
+            stream,
+            sources[2].clone(),
+            state.clone(),
+            registry,
+        ));
+        while sources[1].receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        state.set_stream_status("radio", StreamStatus::Playing);
+        sources[0].publish(Bytes::from_static(b"silence"));
+        assert_eq!(audio.recv().await.unwrap().wire_bytes, "silence");
+        sources[1].publish(Bytes::from_static(b"news"));
+        assert_eq!(audio.recv().await.unwrap().wire_bytes, "news");
+        assert_eq!(
+            next_status(&mut events, "meta").await,
+            StreamStatus::Playing
+        );
+
+        // Nothing at all arrives any more.
+        assert_eq!(next_status(&mut events, "meta").await, StreamStatus::Idle);
+        task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_source_starts_once_its_command_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sonium-late-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("source");
+        let (mut audio, state, _cancel, task) =
+            start(test_source("late", format!("pipe://{}", script.display())));
+        state.register_stream(
+            "late", None, "pcm", "", "-", 200, false, 10, false, None, false,
+        );
+        timeout(Duration::from_secs(1), async {
+            while state.stream_status("late") != Some(StreamStatus::Recovering) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the missing command was not reported");
+
+        let staged = dir.join("staged");
+        std::fs::write(&staged, "#!/bin/sh\nhead -c 160 /dev/zero\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&staged, &script).unwrap();
+        let frame = timeout(Duration::from_secs(4), audio.recv()).await;
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        frame.expect("the command was not retried").unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepting_survives_transient_errors() {
+        let mut attempts = 0;
+        let accepted = accept_retrying("test", || {
+            attempts += 1;
+            let result = if attempts < 4 {
+                Err(io::Error::from_raw_os_error(24)) // EMFILE
+            } else {
+                Ok("client")
+            };
+            std::future::ready(result)
+        })
+        .await;
+        assert_eq!(accepted, "client");
     }
 }

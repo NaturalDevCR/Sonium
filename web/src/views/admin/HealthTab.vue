@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useServerStore } from '@/stores/server';
-import { api, type SystemLogOptions } from '@/lib/api';
+import { api, clientLabel, type SystemLogOptions } from '@/lib/api';
 import { ref, onMounted, onUnmounted, computed } from 'vue';
 
 const server = useServerStore();
@@ -156,7 +156,7 @@ async function setObservability(clientId: string, enabled: boolean) {
                       <span class="mdi mdi-speaker"></span>
                     </div>
                     <div>
-                      <p class="text-sm font-semibold text-white">{{ client.display_name || client.hostname }}</p>
+                      <p class="text-sm font-semibold text-white">{{ clientLabel(client) }}</p>
                       <p class="text-xs text-slate-500 font-mono">{{ client.id }}</p>
                     </div>
                   </div>

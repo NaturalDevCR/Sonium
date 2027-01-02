@@ -136,7 +136,7 @@ async fn put_config_raw(State(s): State<ConfigApiState>, body: String) -> Respon
         return *response;
     }
 
-    match std::fs::write(&s.config_path, &body) {
+    match crate::persistence::replace_contents(&s.config_path, body.as_bytes()) {
         Ok(_) => {
             tracing::info!(path = %s.config_path.display(), "Config file updated via API");
             StatusCode::NO_CONTENT.into_response()

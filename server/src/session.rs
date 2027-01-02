@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
@@ -51,6 +51,7 @@ use sonium_protocol::{
 };
 use sonium_transport::{sender::MediaSender, ArqSender, RtpUdpMediaSender, TransportMode};
 
+use crate::auto_buffer::SessionBuffer;
 use crate::broadcaster::{lookup, AudioFrame, BroadcasterRegistry};
 use crate::metrics;
 
@@ -67,9 +68,6 @@ const TCP_SNDBUF: u32 = 262_144;
 // Consecutive clean health-report intervals required before leaving Recovering.
 // At the default 2-second reporting cadence this equals 10 seconds of clean signal.
 const STABLE_STREAK_REQUIRED: u32 = 5;
-const AUTO_BUFFER_CLEAN_INTERVALS_BEFORE_STEP_DOWN: u32 = 8;
-const AUTO_BUFFER_RTP_BURST_THRESHOLD: u32 = 6;
-const AUTO_BUFFER_STALE_BURST_THRESHOLD: u32 = 4;
 
 /// A global admission slot held for the complete lifetime of one TCP session.
 /// Dropping it releases capacity on every normal, error, or cancellation path.
@@ -234,122 +232,6 @@ async fn tcp_writer_task(
     warn!(%peer, audio_frames_written, audio_frames_dropped, slow_writes, "writer task exiting");
 }
 
-#[derive(Debug)]
-struct AutoBufferTuner {
-    enabled: bool,
-    min_ms: u32,
-    max_ms: u32,
-    step_up_ms: u32,
-    step_down_ms: u32,
-    cooldown: Duration,
-    last_adjust: Instant,
-    last_underrun: u32,
-    last_stale: u32,
-    last_rtp_gaps: u32,
-    last_rtp_concealed: u32,
-    last_rtp_decode_errors: u32,
-    clean_intervals: u32,
-}
-
-impl AutoBufferTuner {
-    fn from_config(cfg: &ServerConfig) -> Self {
-        let min_ms = cfg.server.auto_buffer.min_ms.max(40);
-        let max_ms = cfg.server.auto_buffer.max_ms.max(min_ms);
-        Self {
-            enabled: cfg.server.auto_buffer.enabled,
-            min_ms,
-            max_ms,
-            step_up_ms: cfg.server.auto_buffer.step_up_ms.max(20),
-            step_down_ms: cfg.server.auto_buffer.step_down_ms.max(10),
-            cooldown: Duration::from_millis(cfg.server.auto_buffer.cooldown_ms.max(1_000)),
-            last_adjust: Instant::now(),
-            last_underrun: 0,
-            last_stale: 0,
-            last_rtp_gaps: 0,
-            last_rtp_concealed: 0,
-            last_rtp_decode_errors: 0,
-            clean_intervals: 0,
-        }
-    }
-
-    fn on_health(&mut self, report: &HealthReport, current_buffer_ms: u32) -> Option<u32> {
-        if !self.enabled {
-            self.remember(report);
-            return None;
-        }
-
-        let now = Instant::now();
-        let underrun_delta = report.underrun_count.saturating_sub(self.last_underrun);
-        let stale_delta = report.stale_drop_count.saturating_sub(self.last_stale);
-        let rtp_gap_delta = report.rtp_sequence_gaps.saturating_sub(self.last_rtp_gaps);
-        let rtp_concealed_delta = report
-            .rtp_concealed_packets
-            .saturating_sub(self.last_rtp_concealed);
-        let rtp_decode_error_delta = report
-            .rtp_decode_error_count
-            .saturating_sub(self.last_rtp_decode_errors);
-        let high_jitter = report.jitter_ms > (current_buffer_ms.saturating_mul(7) / 10).max(80);
-        let low_jitter = report.jitter_ms < (current_buffer_ms.saturating_mul(35) / 100).max(40);
-        let stale_burst = stale_delta > AUTO_BUFFER_STALE_BURST_THRESHOLD;
-        let rtp_burst = rtp_gap_delta > AUTO_BUFFER_RTP_BURST_THRESHOLD
-            || rtp_concealed_delta > AUTO_BUFFER_RTP_BURST_THRESHOLD;
-        let rtp_activity =
-            rtp_gap_delta > 0 || rtp_concealed_delta > 0 || rtp_decode_error_delta > 0;
-        let unhealthy = underrun_delta > 0
-            || stale_delta > 0
-            || high_jitter
-            || rtp_decode_error_delta > 0
-            || rtp_burst;
-
-        if unhealthy || rtp_activity {
-            self.clean_intervals = 0;
-        } else {
-            self.clean_intervals = self.clean_intervals.saturating_add(1);
-        }
-
-        self.remember(report);
-
-        if now.duration_since(self.last_adjust) < self.cooldown {
-            return None;
-        }
-
-        if unhealthy && current_buffer_ms < self.max_ms {
-            self.last_adjust = now;
-            let severe =
-                underrun_delta > 0 || stale_burst || rtp_burst || rtp_decode_error_delta > 0;
-            let step = if severe {
-                self.step_up_ms.saturating_mul(2)
-            } else {
-                self.step_up_ms
-            };
-            return Some(current_buffer_ms.saturating_add(step).min(self.max_ms));
-        }
-
-        if self.clean_intervals >= AUTO_BUFFER_CLEAN_INTERVALS_BEFORE_STEP_DOWN
-            && low_jitter
-            && current_buffer_ms > self.min_ms
-        {
-            self.last_adjust = now;
-            self.clean_intervals = 0;
-            return Some(
-                current_buffer_ms
-                    .saturating_sub(self.step_down_ms)
-                    .max(self.min_ms),
-            );
-        }
-
-        None
-    }
-
-    fn remember(&mut self, report: &HealthReport) {
-        self.last_underrun = report.underrun_count;
-        self.last_stale = report.stale_drop_count;
-        self.last_rtp_gaps = report.rtp_sequence_gaps;
-        self.last_rtp_concealed = report.rtp_concealed_packets;
-        self.last_rtp_decode_errors = report.rtp_decode_error_count;
-    }
-}
-
 #[derive(Debug, Default)]
 struct HealthTransitionTracker {
     last_report: Option<HealthReport>,
@@ -441,12 +323,6 @@ fn classify_health_report(
         return AudioHealthState::Buffering;
     }
 
-    let underrun_delta = report
-        .underrun_count
-        .saturating_sub(previous.underrun_count);
-    let stale_delta = report
-        .stale_drop_count
-        .saturating_sub(previous.stale_drop_count);
     let high_jitter = report.jitter_ms > jitter_warning_ms(current_buffer_ms);
     let low_buffer = playout_queue_ms < low_buffer_warning_ms(current_buffer_ms);
     let callback_unhealthy =
@@ -465,9 +341,10 @@ fn classify_health_report(
     // path.  Decode errors and larger gap bursts remain hard signals.
     let rtp_degraded = rtp_gap_delta > 2 || rtp_decode_error_delta > 0;
 
-    if underrun_delta > 0 {
+    // Clients reset these two after every report; the RTP counters keep growing.
+    if report.underrun_count > 0 {
         AudioHealthState::Underrun
-    } else if stale_delta > 0
+    } else if report.stale_drop_count > 0
         || report.overrun_count > 0
         || high_jitter
         || low_buffer
@@ -596,6 +473,9 @@ async fn session_loop(
     } = ctx;
     let client_id = client_id.as_str();
 
+    // Subscribed before reading any state, so that no change falls in between.
+    let mut events_rx = state.events().subscribe();
+
     // Resolve initial stream subscription.
     let mut stream_id = state
         .client_stream_id(client_id)
@@ -617,10 +497,13 @@ async fn session_loop(
     // We must send these before spawning the writer so they arrive
     // before we start sending audio — but the writer task hasn't started
     // yet, so we queue them.
+    let mut headers = CodecHeaders {
+        ordered_tx: None,
+        ctrl_tx: ctrl_tx.clone(),
+        sent: None,
+    };
     if let Some(b) = &bc {
-        if let Some(hdr) = b.codec_header() {
-            queue_control_frame(&ctrl_tx, hdr.to_vec())?;
-        }
+        headers.send_for(b)?;
     }
 
     let init_vol = state.effective_volume(client_id).unwrap_or((100, false));
@@ -633,12 +516,7 @@ async fn session_loop(
     let (init_eq_bands, init_eq_enabled) = state.get_stream_eq(&stream_id).unwrap_or_default();
 
     // Send initial ServerSettings.
-    let init_buffer = bc
-        .as_ref()
-        .map(|b| b.buffer_ms)
-        .unwrap_or(cfg.server.audio.buffer_ms);
-    let mut current_buffer_ms = init_buffer;
-    let mut auto_buffer_tuner = AutoBufferTuner::from_config(&cfg);
+    let mut buffer = SessionBuffer::new(bc.as_ref().map(|b| b.buffer.clone()), &cfg);
 
     // Determine transport mode from runtime state (operator-mutable via API).
     let transport_mode = state.transport_mode();
@@ -717,7 +595,7 @@ async fn session_loop(
     // Queue initial ServerSettings via control channel.
     {
         let settings = ServerSettings {
-            buffer_ms: current_buffer_ms as i32,
+            buffer_ms: buffer.ms() as i32,
             output_prefill_ms: cfg.server.audio.output_prefill_ms,
             latency: init_latency,
             volume: init_vol.0,
@@ -734,7 +612,7 @@ async fn session_loop(
             &ctrl_tx,
             Message::ServerSettings(settings).encode_with_header(hdr),
         )?;
-        info!(%peer, buffer_ms = current_buffer_ms, "ServerSettings sent to client");
+        info!(%peer, buffer_ms = buffer.ms(), "ServerSettings sent to client");
     }
 
     info!(%peer, stream = %stream_id, transport = %effective_mode, "Session ready");
@@ -748,7 +626,6 @@ async fn session_loop(
     let mut last_forwarded_ts: Option<i64> = None;
     // After a seamless switch: drop every chunk at or before this timestamp.
     let mut drop_through_ts: Option<i64> = None;
-    let mut events_rx = state.events().subscribe();
     let mut announcement_rx = state.subscribe_announcement_controls();
     let mut announcement_queue = AnnouncementControlQueue::new(ctrl_tx.clone());
     if let Some(control) = state.pending_announcement_control(&group_id) {
@@ -775,6 +652,9 @@ async fn session_loop(
     // server offset, which is what keeps a group in sync.
 
     // ── Spawn the dedicated writer task ──────────────────────────────
+    if udp_media.is_none() {
+        headers.ordered_tx = Some(audio_tx.clone());
+    }
     let audio_write_task = if let Some(media) = udp_media {
         // For UDP transports (RTP or ARQ): audio goes through the UDP sender,
         // control through TCP writer.
@@ -856,6 +736,47 @@ async fn session_loop(
     };
     let (audio_write_task, control_write_task) = audio_write_task;
 
+    // Move to whatever the client should be hearing now and push the settings
+    // that go with it.
+    macro_rules! resync {
+        () => {
+            if let Err(error) = media_switch(
+                &state,
+                client_id,
+                &ctrl_tx,
+                &mut headers,
+                &registry,
+                &mut audio_rx,
+                &mut stream_id,
+                &mut bc,
+                &mut buffer,
+                &cfg,
+                &effective_mode,
+                server_udp_port,
+                &mut shadow_rx,
+                &mut last_forwarded_ts,
+                &mut drop_through_ts,
+            ) {
+                break Err(error);
+            }
+        };
+    }
+    // Follow the client into another group, replaying its pending announcement.
+    macro_rules! enter_group {
+        ($new_group:expr) => {{
+            let new_group: String = $new_group;
+            let pending = state.pending_announcement_control(&new_group);
+            if announcement_queue
+                .reconcile_group_change(&group_id, &new_group, pending.as_ref())
+                .is_err()
+            {
+                warn!(%peer, "Announcement control queue saturated during group change; disconnecting slow client");
+                break Err(anyhow::anyhow!("announcement control queue saturated"));
+            }
+            group_id = new_group;
+        }};
+    }
+
     let result = loop {
         tokio::select! {
             biased;
@@ -864,6 +785,13 @@ async fn session_loop(
             frame = recv_audio(&mut audio_rx) => {
                 match frame {
                     Ok(f) => {
+                        if bc.as_ref().is_some_and(|b| headers.outdated(b)) {
+                            // The stream changed codec. Start over with its new
+                            // header, without the frames queued until then.
+                            stream_id.clear();
+                            resync!();
+                            continue;
+                        }
                         if let Some(ts) = wire_chunk_timestamp_us(&f.wire_bytes) {
                             if let Some(through) = drop_through_ts {
                                 if ts <= through {
@@ -888,6 +816,12 @@ async fn session_loop(
                 }
             }
 
+            // ── The stream's buffer moved: every client follows ───────────
+            _ = buffer.changed() => {
+                resync!();
+                debug!(%peer, stream = %stream_id, buffer_ms = buffer.ms(), "Auto buffer adjusted");
+            }
+
             // ── Incoming message from client ──────────────────────────────
             incoming = incoming_rx.recv() => {
                 let Some(incoming) = incoming else {
@@ -902,12 +836,9 @@ async fn session_loop(
                                 state: &state,
                                 client_id,
                                 session_generation,
-                                current_buffer_ms: &mut current_buffer_ms,
-                                auto_buffer_tuner: &mut auto_buffer_tuner,
+                                buffer: &mut buffer,
                                 health_tracker: &mut health_tracker,
                                 transport_mode: effective_mode.to_string(),
-                                server_udp_port,
-                                output_prefill_ms: cfg.server.audio.output_prefill_ms,
                             },
                             hdr,
                             &payload,
@@ -946,67 +877,41 @@ async fn session_loop(
                     Ok(Event::ClientGroupChanged { client_id: cid, group_id: new_gid })
                         if cid == client_id =>
                     {
-                        let old_group_id = group_id.clone();
-                        let pending = state.pending_announcement_control(&new_gid);
-                        if announcement_queue
-                            .reconcile_group_change(
-                                &old_group_id,
-                                &new_gid,
-                                pending.as_ref(),
-                            )
-                            .is_err()
-                        {
-                            warn!(%peer, "Announcement control queue saturated during group change; disconnecting slow client");
-                            break Err(anyhow::anyhow!("announcement control queue saturated"));
-                        }
-                        group_id = new_gid.clone();
-                        // Look up the stream for the new group (or an active media override).
-                        if let Some(new_sid) = state.client_stream_id(client_id) {
-                            if let Err(error) = switch_stream(
-                                &ctrl_tx, &registry,
-                                &mut audio_rx, &mut stream_id, &mut bc,
-                                &new_sid,
-                            ) {
-                                break Err(error);
-                            }
-                            current_buffer_ms =
-                                bc.as_ref().map(|x| x.buffer_ms).unwrap_or(cfg.server.audio.buffer_ms);
-                        }
+                        enter_group!(new_gid);
+                        // Follow the new group's stream (or an active media override).
+                        resync!();
                     }
 
-                    Ok(Event::GroupStreamChanged { group_id: gid, stream_id: new_sid })
+                    Ok(Event::GroupStreamChanged { group_id: gid, .. })
                         if gid == group_id =>
                     {
                         // An active media override keeps priority over the group stream.
-                        let new_sid = state.client_stream_id(client_id).unwrap_or(new_sid);
-                        if let Err(error) = switch_stream(
-                            &ctrl_tx, &registry,
-                            &mut audio_rx, &mut stream_id, &mut bc,
-                            &new_sid,
-                        ) {
-                            break Err(error);
-                        }
-                        current_buffer_ms =
-                            bc.as_ref().map(|x| x.buffer_ms).unwrap_or(cfg.server.audio.buffer_ms);
+                        resync!();
                     }
 
                     Ok(Event::StreamRestarted { stream_id: sid })
                         if sid == stream_id =>
                     {
-                        // The stream we are listening to was restarted (e.g. config reload).
-                        // Force a re-subscription. We trick switch_stream by temporarily
-                        // clearing our current stream_id.
-                        let current_sid = stream_id.clone();
-                        stream_id.clear();
-                        if let Err(error) = switch_stream(
-                            &ctrl_tx, &registry,
-                            &mut audio_rx, &mut stream_id, &mut bc,
-                            &current_sid,
-                        ) {
-                            break Err(error);
+                        // Forget the stream, so that switching subscribes again,
+                        // unless its first new frame has already done that.
+                        let current = lookup(&registry, &sid);
+                        let up_to_date = bc.as_ref().zip(current.as_ref()).is_some_and(
+                            |(ours, current)| {
+                                Arc::ptr_eq(ours, current) && !headers.outdated(ours)
+                            },
+                        );
+                        if !up_to_date {
+                            stream_id.clear();
+                            resync!();
                         }
-                        current_buffer_ms =
-                            bc.as_ref().map(|x| x.buffer_ms).unwrap_or(cfg.server.audio.buffer_ms);
+                    }
+
+                    Ok(Event::StreamRestarted { stream_id: sid })
+                        if shadow_rx.as_ref().is_some_and(|(music, _)| *music == sid) =>
+                    {
+                        // The music under an announcement restarted. Forget its
+                        // receiver, so that returning to it sends a new header.
+                        shadow_rx = None;
                     }
 
                     Ok(Event::StreamRemoved { stream_id: sid })
@@ -1018,78 +923,48 @@ async fn session_loop(
                         bc = None;
                     }
 
-                    Ok(Event::VolumeChanged { client_id: cid, volume, muted })
-                        if cid == client_id =>
-                    {
-                        // A temporary announcement volume wins until the media ends.
-                        let (volume, muted) = state.effective_volume(client_id).unwrap_or((volume, muted));
-                        let c = state.get_client(client_id);
-                        let lat = c.as_ref().map(|c| c.latency_ms).unwrap_or(0);
-                        let obs = c.as_ref().map(|c| c.observability_enabled).unwrap_or(false);
-                        let (eq, en) = state.get_stream_eq(&stream_id).unwrap_or_default();
-                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, current_buffer_ms, volume, muted, lat, eq, en, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
-                            break Err(error);
-                        }
-                        debug!(%peer, volume, muted, "Volume settings pushed to client");
+                    // Settings are read back from the state rather than the event,
+                    // because an announcement may override some of them.
+                    Ok(
+                        Event::VolumeChanged { client_id: cid, .. }
+                        | Event::LatencyChanged { client_id: cid, .. },
+                    ) if cid == client_id => {
+                        resync!();
+                        debug!(%peer, "Client settings pushed");
                     }
 
-                    Ok(Event::LatencyChanged { client_id: cid, latency_ms })
-                        if cid == client_id =>
+                    Ok(Event::StreamEqChanged { stream_id: sid, .. })
+                        if sid == stream_id
+                            || state.duck_stream_base(&stream_id).as_deref() == Some(&*sid) =>
                     {
-                        let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
-                        let obs = state.get_client(client_id).map(|c| c.observability_enabled).unwrap_or(false);
-                        let (eq, en) = state.get_stream_eq(&stream_id).unwrap_or_default();
-                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, current_buffer_ms, vol, muted, latency_ms, eq, en, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
-                            break Err(error);
-                        }
-                        debug!(%peer, latency_ms, "Latency settings pushed to client");
-                    }
-
-                    Ok(Event::ClientObservabilityChanged { client_id: cid, enabled })
-                        if cid == client_id =>
-                    {
-                        debug!(%peer, enabled, "Observability updated server-side");
-                    }
-
-                    Ok(Event::StreamEqChanged { stream_id: sid, eq_bands, enabled })
-                        if sid == stream_id =>
-                    {
-                        let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
-                        let c = state.get_client(client_id);
-                        let lat = c.as_ref().map(|c| c.latency_ms).unwrap_or(0);
-                        let obs = c.as_ref().map(|c| c.observability_enabled).unwrap_or(false);
-                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, current_buffer_ms, vol, muted, lat, eq_bands, enabled, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
-                            break Err(error);
-                        }
+                        resync!();
                         debug!(%peer, stream_id, "Stream EQ settings pushed to client");
                     }
 
                     Ok(Event::MediaStarted { media })
                         if media.client_ids.iter().any(|c| c == client_id) =>
                     {
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                            break Err(error);
-                        }
+                        resync!();
                     }
 
                     Ok(Event::MediaFinished { client_ids, .. })
                         if client_ids.iter().any(|c| c == client_id) =>
                     {
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                            break Err(error);
-                        }
+                        resync!();
                     }
 
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!(%peer, dropped = n, "Event bus lagged");
-                        // Events may have been missed: resynchronise the stream.
-                        if let Some(sid) = state.client_stream_id(client_id) {
-                            if sid != stream_id {
-                                if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut current_buffer_ms, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                            break Err(error);
-                        }
+                        // Any of the events above may have been missed.
+                        if let Some(current) = state.get_client(client_id).map(|c| c.group_id) {
+                            if current != group_id {
+                                enter_group!(current);
                             }
                         }
+                        // Including a restart with another codec, so start afresh.
+                        stream_id.clear();
+                        shadow_rx = None;
+                        resync!();
                     }
                     _ => {}
                 }
@@ -1110,18 +985,20 @@ async fn session_loop(
     result
 }
 
-/// Move the session to the client's effective stream after a media
-/// override started or ended, and push the (possibly temporary) volume.
+/// Move the session to the client's effective stream after its group, the
+/// group's stream or a media override changed, and push the settings that go
+/// with it: buffer, EQ and the (possibly temporary) volume.
 #[allow(clippy::too_many_arguments)]
 fn media_switch(
     state: &Arc<ServerState>,
     client_id: &str,
     ctrl_tx: &mpsc::Sender<Vec<u8>>,
+    headers: &mut CodecHeaders,
     registry: &Arc<BroadcasterRegistry>,
     audio_rx: &mut Option<broadcast::Receiver<AudioFrame>>,
     stream_id: &mut String,
     bc: &mut Option<Arc<crate::broadcaster::Broadcaster>>,
-    current_buffer_ms: &mut u32,
+    buffer: &mut SessionBuffer,
     cfg: &ServerConfig,
     effective_mode: &TransportMode,
     server_udp_port: u16,
@@ -1137,7 +1014,9 @@ fn media_switch(
     let back_from_duck = shadow.as_ref().is_some_and(|(sid, _)| *sid == target);
     let target_bc = lookup(registry, &target);
 
-    if into_duck && target_bc.is_some() {
+    if target == *stream_id {
+        // Already there; only the settings may have changed.
+    } else if into_duck && target_bc.is_some() {
         // Ducked announcement: same codec and timeline as the music stream, so
         // no CodecHeader (the client keeps its decoder and buffer). Keep the
         // music receiver buffering to switch back without a gap.
@@ -1163,12 +1042,9 @@ fn media_switch(
         *shadow = None;
         *last_ts = None;
         *drop_through = None;
-        switch_stream(ctrl_tx, registry, audio_rx, stream_id, bc, &target)?;
+        switch_stream(headers, registry, audio_rx, stream_id, bc, &target)?;
     }
-    *current_buffer_ms = bc
-        .as_ref()
-        .map(|x| x.buffer_ms)
-        .unwrap_or(cfg.server.audio.buffer_ms);
+    buffer.follow(bc.as_ref().map(|b| b.buffer.clone()));
 
     let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
     let c = state.get_client(client_id);
@@ -1181,7 +1057,7 @@ fn media_switch(
     let (eq, en) = state.get_stream_eq(&eq_stream).unwrap_or_default();
     send_server_settings_via_channel(
         ctrl_tx,
-        *current_buffer_ms,
+        buffer.ms(),
         vol,
         muted,
         lat,
@@ -1208,9 +1084,39 @@ fn already_forwarded(last_ts: Option<i64>, ts: i64) -> bool {
     matches!(last_ts, Some(last) if ts <= last && last - ts < 2_000_000)
 }
 
+/// Tells the client how to decode the audio that follows.
+struct CodecHeaders {
+    /// The audio queue, when it shares the TCP connection: the writer sends
+    /// audio before control frames, so a header has to queue up with the audio.
+    ordered_tx: Option<mpsc::Sender<bytes::Bytes>>,
+    ctrl_tx: mpsc::Sender<Vec<u8>>,
+    /// The header that the client has.
+    sent: Option<bytes::Bytes>,
+}
+
+impl CodecHeaders {
+    fn send_for(&mut self, bc: &crate::broadcaster::Broadcaster) -> anyhow::Result<()> {
+        self.sent = bc.codec_header();
+        let Some(header) = &self.sent else {
+            return Ok(());
+        };
+        match &self.ordered_tx {
+            Some(tx) => tx
+                .try_send(header.clone())
+                .map_err(|e| anyhow::anyhow!("cannot queue the codec header: {e}")),
+            None => queue_control_frame(&self.ctrl_tx, header.to_vec()).map(|_| ()),
+        }
+    }
+
+    /// Whether the frames of `bc` now need another header than the client has.
+    fn outdated(&self, bc: &crate::broadcaster::Broadcaster) -> bool {
+        bc.codec_header() != self.sent
+    }
+}
+
 /// Re-subscribe to a different stream broadcaster and notify the client.
 fn switch_stream(
-    ctrl_tx: &mpsc::Sender<Vec<u8>>,
+    headers: &mut CodecHeaders,
     registry: &Arc<BroadcasterRegistry>,
     audio_rx: &mut Option<broadcast::Receiver<AudioFrame>>,
     stream_id: &mut String,
@@ -1227,9 +1133,7 @@ fn switch_stream(
     let new_bc = lookup(registry, new_sid);
     if let Some(bc) = &new_bc {
         // Send the new stream's CodecHeader so the client re-initialises its decoder.
-        if let Some(hdr) = bc.codec_header() {
-            queue_control_frame(ctrl_tx, hdr.to_vec())?;
-        }
+        headers.send_for(bc)?;
         *audio_rx = Some(bc.subscribe());
     } else {
         *audio_rx = None;
@@ -1289,12 +1193,9 @@ struct ClientMsgContext<'a> {
     state: &'a ServerState,
     client_id: &'a str,
     session_generation: u64,
-    current_buffer_ms: &'a mut u32,
-    auto_buffer_tuner: &'a mut AutoBufferTuner,
+    buffer: &'a mut SessionBuffer,
     health_tracker: &'a mut HealthTransitionTracker,
     transport_mode: String,
-    server_udp_port: u16,
-    output_prefill_ms: u32,
 }
 
 async fn handle_client_msg(
@@ -1347,7 +1248,7 @@ async fn handle_client_msg(
                     ctx.client_id,
                     &ctx.transport_mode,
                     &health,
-                    *ctx.current_buffer_ms,
+                    ctx.buffer.ms(),
                 );
                 metrics::observe_client_health(
                     ctx.client_id,
@@ -1356,37 +1257,7 @@ async fn handle_client_msg(
                     health_state,
                 );
 
-                if let Some(next_buffer_ms) = ctx
-                    .auto_buffer_tuner
-                    .on_health(&health, *ctx.current_buffer_ms)
-                {
-                    let (volume, muted) =
-                        ctx.state.get_volume(ctx.client_id).unwrap_or((100, false));
-                    let c = ctx.state.get_client(ctx.client_id);
-                    let latency_ms = c.as_ref().map(|x| x.latency_ms).unwrap_or(0);
-                    let obs = c.as_ref().map(|x| x.observability_enabled).unwrap_or(false);
-                    let stream_id = ctx
-                        .state
-                        .client_stream_id(ctx.client_id)
-                        .unwrap_or_else(|| "default".into());
-                    let (eq_bands, eq_enabled) =
-                        ctx.state.get_stream_eq(&stream_id).unwrap_or_default();
-                    send_server_settings_via_channel(
-                        ctx.ctrl_tx,
-                        next_buffer_ms,
-                        volume,
-                        muted,
-                        latency_ms,
-                        eq_bands,
-                        eq_enabled,
-                        obs,
-                        ctx.transport_mode.clone(),
-                        ctx.server_udp_port,
-                        ctx.output_prefill_ms,
-                    )?;
-                    *ctx.current_buffer_ms = next_buffer_ms;
-                    debug!(client_id = %ctx.client_id, buffer_ms = next_buffer_ms, "Auto buffer adjusted");
-                }
+                ctx.buffer.on_health(&health);
                 // Always store the latest health snapshot so the sync page and
                 // group-sync calculations have up-to-date data.
                 ctx.state.set_client_health(ctx.client_id, health);
@@ -1989,6 +1860,294 @@ mod tests {
         );
     }
 
+    /// Decoding a frame with the previous codec is audible as noise.
+    #[tokio::test]
+    async fn a_new_codec_header_arrives_before_the_frames_that_need_it() {
+        use sonium_protocol::messages::WireChunk;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_stream, peer) = listener.accept().await.unwrap();
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        state
+            .try_client_connected("kitchen", "h", "Sonium", "linux", "x", peer, 4)
+            .unwrap();
+        let group = state.get_client("kitchen").unwrap().group_id;
+        let registry = crate::broadcaster::new_registry();
+        let music = Arc::new(crate::broadcaster::Broadcaster::new("music", 1_000));
+        let header = |codec: &str| {
+            bytes::Bytes::from(
+                Message::CodecHeader(sonium_protocol::messages::CodecHeader::new(codec, vec![]))
+                    .encode(),
+            )
+        };
+        music.set_codec_header(header("opus"));
+        state.register_stream(
+            "music",
+            None,
+            "pcm",
+            "48000:16:2",
+            "test",
+            1_000,
+            true,
+            20,
+            false,
+            None,
+            false,
+        );
+        crate::broadcaster::register(&registry, music.clone());
+        assert!(state.set_group_stream(&group, "music"));
+        let (reader, writer) = server_stream.into_split();
+        let session = tokio::spawn(session_loop(
+            reader,
+            writer,
+            peer,
+            SessionLoopContext {
+                registry,
+                cfg: ServerConfig::default(),
+                state: state.clone(),
+                client_id: "kitchen".into(),
+                session_generation: 1,
+                udp_socket: None,
+                hello_udp_port: 0,
+                nack_router: crate::nack_router::NackRouter::new(),
+            },
+        ));
+        let mut next = async || {
+            timeout(Duration::from_secs(2), read_message(&mut client))
+                .await
+                .expect("the server sent nothing")
+                .unwrap()
+        };
+        let chunk = |ts_us: i64, audio: u8| {
+            bytes::Bytes::from(
+                Message::WireChunk(WireChunk::new(
+                    Timestamp::from_micros(ts_us),
+                    vec![audio; 4],
+                ))
+                .encode(),
+            )
+        };
+        assert!(matches!(next().await, Message::CodecHeader(h) if h.codec == "opus"));
+        assert!(matches!(next().await, Message::ServerSettings(_)));
+        while music.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        music.publish(chunk(1_000_000, 1));
+        assert!(matches!(next().await, Message::WireChunk(_)));
+
+        // What a meta stream does when it falls back to another codec.
+        music.set_codec_header(header("flac"));
+        state.events().emit(Event::StreamRestarted {
+            stream_id: "music".into(),
+        });
+        music.publish(chunk(1_020_000, 2));
+        let mut received = Vec::new();
+        for n in 0..5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            music.publish(chunk(1_040_000 + n * 20_000, 2));
+        }
+        while !matches!(received.last(), Some(Message::WireChunk(_))) {
+            received.push(next().await);
+        }
+        let headers: Vec<_> = received
+            .iter()
+            .filter_map(|m| match m {
+                Message::CodecHeader(h) => Some(h.codec.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, ["flac"]);
+        session.abort();
+    }
+
+    /// Moving a client to another stream must tell it the new buffer, or it
+    /// plays out of sync with clients that joined that stream directly.
+    #[tokio::test]
+    async fn stream_change_sends_settings_and_forwards_older_timestamps() {
+        use sonium_protocol::messages::WireChunk;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_stream, peer) = listener.accept().await.unwrap();
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        state
+            .try_client_connected("kitchen", "h", "Sonium", "linux", "x", peer, 4)
+            .unwrap();
+        let group = state.get_client("kitchen").unwrap().group_id;
+        let registry = crate::broadcaster::new_registry();
+        let music = Arc::new(crate::broadcaster::Broadcaster::new("music", 1_000));
+        let radio = Arc::new(crate::broadcaster::Broadcaster::new("radio", 200));
+        for bc in [&music, &radio] {
+            state.register_stream(
+                &bc.stream_id,
+                None,
+                "pcm",
+                "48000:16:2",
+                "test",
+                bc.buffer.ms(),
+                true,
+                20,
+                false,
+                None,
+                false,
+            );
+            crate::broadcaster::register(&registry, bc.clone());
+        }
+        assert!(state.set_group_stream(&group, "music"));
+        let registry_for_restart = registry.clone();
+        let (reader, writer) = server_stream.into_split();
+        let session = tokio::spawn(session_loop(
+            reader,
+            writer,
+            peer,
+            SessionLoopContext {
+                registry,
+                cfg: ServerConfig::default(),
+                state: state.clone(),
+                client_id: "kitchen".into(),
+                session_generation: 1,
+                udp_socket: None,
+                hello_udp_port: 0,
+                nack_router: crate::nack_router::NackRouter::new(),
+            },
+        ));
+        async fn next(client: &mut TcpStream) -> Message {
+            timeout(Duration::from_secs(2), read_message(client))
+                .await
+                .expect("the server sent nothing")
+                .unwrap()
+        }
+        let chunk = |ts_us: i64| {
+            bytes::Bytes::from(
+                Message::WireChunk(WireChunk::new(Timestamp::from_micros(ts_us), vec![0; 4]))
+                    .encode(),
+            )
+        };
+
+        let Message::ServerSettings(settings) = next(&mut client).await else {
+            panic!("expected initial settings");
+        };
+        assert_eq!(settings.buffer_ms, 1_000);
+        // Initial settings are queued just before the subscription is made.
+        while music.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        music.publish(chunk(5_000_000));
+        assert!(matches!(next(&mut client).await, Message::WireChunk(_)));
+
+        assert!(state.set_group_stream(&group, "radio"));
+        let Message::ServerSettings(settings) = next(&mut client).await else {
+            panic!("expected settings for the new stream");
+        };
+        assert_eq!(settings.buffer_ms, 200);
+
+        // The new stream's timeline may sit slightly behind the old one.
+        radio.publish(chunk(4_900_000));
+        assert!(matches!(next(&mut client).await, Message::WireChunk(_)));
+
+        // A restarted stream may also come back with another buffer.
+        let radio = Arc::new(crate::broadcaster::Broadcaster::new("radio", 400));
+        crate::broadcaster::register(&registry_for_restart, radio);
+        state.events().emit(Event::StreamRestarted {
+            stream_id: "radio".into(),
+        });
+        let Message::ServerSettings(settings) = next(&mut client).await else {
+            panic!("expected settings after the restart");
+        };
+        assert_eq!(settings.buffer_ms, 400);
+        session.abort();
+    }
+
+    /// The buffer decides when audio is played, so rooms on one stream only
+    /// stay in sync if automatic tuning moves all of them together.
+    #[tokio::test]
+    async fn auto_buffer_moves_every_client_of_the_stream_together() {
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let registry = crate::broadcaster::new_registry();
+        crate::broadcaster::register(
+            &registry,
+            Arc::new(crate::broadcaster::Broadcaster::new("default", 200)),
+        );
+        let mut cfg = ServerConfig::default();
+        cfg.server.auto_buffer.enabled = true;
+        cfg.server.auto_buffer.step_up_ms = 100;
+        cfg.server.auto_buffer.cooldown_ms = 1_000;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        async fn next_buffer(client: &mut TcpStream) -> i32 {
+            match timeout(Duration::from_secs(2), read_message(client)).await {
+                Ok(Ok(Message::ServerSettings(settings))) => settings.buffer_ms,
+                other => panic!("expected settings, got {other:?}"),
+            }
+        }
+        let join = |id: &'static str| {
+            let (state, registry, cfg) = (state.clone(), registry.clone(), cfg.clone());
+            let listener = &listener;
+            async move {
+                let client = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (server_stream, peer) = listener.accept().await.unwrap();
+                state
+                    .try_client_connected(id, id, "Sonium", "linux", "x", peer, 4)
+                    .unwrap();
+                let (reader, writer) = server_stream.into_split();
+                tokio::spawn(session_loop(
+                    reader,
+                    writer,
+                    peer,
+                    SessionLoopContext {
+                        registry,
+                        cfg,
+                        state,
+                        client_id: id.into(),
+                        session_generation: 1,
+                        udp_socket: None,
+                        hello_udp_port: 0,
+                        nack_router: crate::nack_router::NackRouter::new(),
+                    },
+                ));
+                client
+            }
+        };
+        let mut good = join("good-wifi").await;
+        let mut bad = join("bad-wifi").await;
+        assert_eq!(next_buffer(&mut good).await, 200);
+        assert_eq!(next_buffer(&mut bad).await, 200);
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let late_chunks = HealthReport::new(0, 0, 1, 150, 5, 0);
+        bad.write_all(&Message::HealthReport(late_chunks).encode())
+            .await
+            .unwrap();
+        assert_eq!(next_buffer(&mut bad).await, 300);
+        assert_eq!(next_buffer(&mut good).await, 300);
+
+        let mut late_joiner = join("late-joiner").await;
+        assert_eq!(next_buffer(&mut late_joiner).await, 300);
+    }
+
     #[tokio::test]
     async fn fatal_client_message_aborts_arq_reader_and_writers() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2104,6 +2263,22 @@ mod tests {
         assert_eq!(feed(&mut t, &r1), AudioHealthState::Underrun);
     }
 
+    /// Clients reset their counters after every report, so the same number
+    /// twice in a row means the problem is still there.
+    #[test]
+    fn a_client_that_keeps_underrunning_does_not_look_recovered() {
+        let mut t = HealthTransitionTracker::default();
+        let r0 = stable_report();
+        feed(&mut t, &r0);
+        let underrun = underrun_report(&r0);
+        feed(&mut t, &underrun);
+        assert_eq!(feed(&mut t, &underrun), AudioHealthState::Underrun);
+
+        let late = stale_report(&r0);
+        feed(&mut t, &late);
+        assert_eq!(feed(&mut t, &late), AudioHealthState::Degraded);
+    }
+
     #[test]
     fn single_clean_interval_after_underrun_is_recovering_not_stable() {
         let mut t = HealthTransitionTracker::default();
@@ -2112,7 +2287,7 @@ mod tests {
         let r1 = underrun_report(&r0);
         feed(&mut t, &r1);
         // One clean interval — must be Recovering, not Stable yet.
-        assert_eq!(feed(&mut t, &r1), AudioHealthState::Recovering);
+        assert_eq!(feed(&mut t, &r0), AudioHealthState::Recovering);
     }
 
     #[test]
@@ -2125,12 +2300,12 @@ mod tests {
 
         // Feed STABLE_STREAK_REQUIRED - 1 clean intervals; should stay Recovering.
         for _ in 0..STABLE_STREAK_REQUIRED - 1 {
-            let s = feed(&mut t, &r_bad);
+            let s = feed(&mut t, &r0);
             assert_eq!(s, AudioHealthState::Recovering);
         }
 
         // The STABLE_STREAK_REQUIRED-th clean interval promotes to Stable.
-        assert_eq!(feed(&mut t, &r_bad), AudioHealthState::Stable);
+        assert_eq!(feed(&mut t, &r0), AudioHealthState::Stable);
     }
 
     #[test]
@@ -2142,15 +2317,15 @@ mod tests {
         feed(&mut t, &r_bad);
 
         // Two clean intervals into recovery…
-        feed(&mut t, &r_bad);
-        feed(&mut t, &r_bad);
+        feed(&mut t, &r0);
+        feed(&mut t, &r0);
 
         // …then a new stale burst — resets streak, back to Degraded.
         let r_stale = stale_report(&r_bad);
         assert_eq!(feed(&mut t, &r_stale), AudioHealthState::Degraded);
 
         // Next clean interval restarts recovery (streak = 1).
-        assert_eq!(feed(&mut t, &r_stale), AudioHealthState::Recovering);
+        assert_eq!(feed(&mut t, &r0), AudioHealthState::Recovering);
     }
 
     #[test]
@@ -2170,78 +2345,5 @@ mod tests {
         feed(&mut t, &r0);
         let r1 = stale_report(&r0);
         assert_eq!(feed(&mut t, &r1), AudioHealthState::Degraded);
-    }
-
-    fn auto_tuner() -> AutoBufferTuner {
-        AutoBufferTuner {
-            enabled: true,
-            min_ms: 1200,
-            max_ms: 2400,
-            step_up_ms: 200,
-            step_down_ms: 50,
-            cooldown: Duration::from_secs(4),
-            last_adjust: Instant::now() - Duration::from_secs(10),
-            last_underrun: 0,
-            last_stale: 0,
-            last_rtp_gaps: 0,
-            last_rtp_concealed: 0,
-            last_rtp_decode_errors: 0,
-            clean_intervals: 0,
-        }
-    }
-
-    fn rtp_report(stale_drops: u32, gaps: u32, concealed: u32, jitter_ms: u32) -> HealthReport {
-        HealthReport::new(0, 0, stale_drops, 1000, jitter_ms, 0)
-            .with_rtp_metrics(10_000, gaps, 0, concealed)
-    }
-
-    #[test]
-    fn auto_buffer_steps_up_on_stale_delta() {
-        let mut t = auto_tuner();
-        let report = rtp_report(1, 0, 0, 0);
-
-        assert_eq!(t.on_health(&report, 1200), Some(1400));
-    }
-
-    #[test]
-    fn auto_buffer_uses_larger_step_for_rtp_burst() {
-        let mut t = auto_tuner();
-        let report = rtp_report(0, AUTO_BUFFER_RTP_BURST_THRESHOLD + 1, 0, 0);
-
-        assert_eq!(t.on_health(&report, 1200), Some(1600));
-    }
-
-    #[test]
-    fn auto_buffer_step_up_saturates_at_the_configured_maximum() {
-        let mut t = auto_tuner();
-        t.max_ms = u32::MAX;
-        t.step_up_ms = u32::MAX;
-        let report = rtp_report(1, 0, 0, 0);
-
-        assert_eq!(t.on_health(&report, u32::MAX - 1), Some(u32::MAX));
-    }
-
-    #[test]
-    fn auto_buffer_does_not_step_down_on_recent_rtp_activity() {
-        let mut t = auto_tuner();
-        t.clean_intervals = AUTO_BUFFER_CLEAN_INTERVALS_BEFORE_STEP_DOWN;
-        let report = rtp_report(0, 1, 1, 0);
-
-        assert_eq!(t.on_health(&report, 1600), None);
-        assert_eq!(t.clean_intervals, 0);
-    }
-
-    #[test]
-    fn auto_buffer_steps_down_only_after_sustained_clean_reports() {
-        let mut t = auto_tuner();
-        let clean = rtp_report(0, 0, 0, 0);
-
-        for _ in 0..AUTO_BUFFER_CLEAN_INTERVALS_BEFORE_STEP_DOWN - 1 {
-            t.last_adjust = Instant::now() - Duration::from_secs(10);
-            assert_eq!(t.on_health(&clean, 1600), None);
-        }
-
-        t.last_adjust = Instant::now() - Duration::from_secs(10);
-        assert_eq!(t.on_health(&clean, 1600), Some(1550));
     }
 }

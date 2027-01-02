@@ -62,6 +62,13 @@ export const useServerStore = defineStore('server', () => {
   }
 
   // ── WebSocket event handlers ───────────────────────────────────────────
+  function placeInGroup(clientId: string, groupId: string) {
+    groups.value = groups.value.map((g) => {
+      const others = g.client_ids.filter((id) => id !== clientId);
+      return { ...g, client_ids: g.id === groupId ? [...others, clientId] : others };
+    });
+  }
+
   function applyEvent(event: Event) {
     lastEventAt.value = Date.now();
     switch (event.type) {
@@ -69,6 +76,9 @@ export const useServerStore = defineStore('server', () => {
         const idx = clients.value.findIndex((c) => c.id === event.client.id);
         if (idx >= 0) clients.value[idx] = event.client;
         else clients.value.push(event.client);
+        if (!groups.value.some((g) => g.id === event.client.group_id && g.client_ids.includes(event.client.id))) {
+          placeInGroup(event.client.id, event.client.group_id);
+        }
         break;
       }
       case 'client_disconnected':
@@ -115,16 +125,11 @@ export const useServerStore = defineStore('server', () => {
         clients.value = clients.value.map((c) =>
           c.id === event.client_id ? { ...c, group_id: event.group_id } : c,
         );
-        groups.value = groups.value.map((g) => ({
-          ...g,
-          client_ids: g.id === event.group_id
-            ? [...g.client_ids, event.client_id]
-            : g.client_ids.filter((id) => id !== event.client_id),
-        }));
+        placeInGroup(event.client_id, event.group_id);
         break;
 
       case 'group_created':
-        groups.value.push(event.group);
+        groups.value = [...groups.value.filter((g) => g.id !== event.group.id), event.group];
         break;
 
       case 'group_deleted':
@@ -152,6 +157,12 @@ export const useServerStore = defineStore('server', () => {
                 recovery: event.recovery ?? null,
               }
             : s,
+        );
+        break;
+
+      case 'stream_metadata':
+        streams.value = streams.value.map((s) =>
+          s.id === event.stream_id ? { ...s, metadata: event.metadata } : s,
         );
         break;
 
@@ -195,11 +206,14 @@ export const useServerStore = defineStore('server', () => {
     connected.value = false;
 
     wsClose = subscribeEvents(
-      (e) => {
+      applyEvent,
+      () => {
         connecting.value = false;
         connected.value = true;
         reconnectAttempt = 0;
-        applyEvent(e);
+        lastEventAt.value = Date.now();
+        // Whatever changed before this connection is not repeated over it.
+        loadAll();
       },
       () => {
         wsClose = null;

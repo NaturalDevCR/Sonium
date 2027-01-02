@@ -7,7 +7,7 @@
  *   - client-gui/package.json
  *   - client-gui/src/App.vue
  *   - web/package.json
- *   - web/src/views/ControlView.vue
+ *   - custom_components/sonium/manifest.json
  *
  * Run this script after changing the version in Cargo.toml and before building.
  */
@@ -75,11 +75,11 @@ function main() {
         `"version": "${version}"`
     );
 
-    // Web UI version badge
+    // Home Assistant integration
     replaceInFile(
-        'web/src/views/ControlView.vue',
-        /<span class="version-tag">v[^<]+<\/span>/,
-        `<span class="version-tag">v${version}</span>`
+        'custom_components/sonium/manifest.json',
+        /"version":\s*"[^"]+"/,
+        `"version": "${version}"`
     );
 
     console.log(`\nAll files synced to v${version}.`);

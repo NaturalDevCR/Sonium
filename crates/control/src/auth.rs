@@ -136,12 +136,12 @@ struct UserRecord {
 }
 
 #[cfg(not(windows))]
-fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     std::fs::rename(source, destination)
 }
 
 #[cfg(windows)]
-fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -452,12 +452,17 @@ impl UserStore {
         self.users.read().is_empty()
     }
 
+    /// Deliberately slow, like everything that hashes a password: call it where
+    /// blocking is fine.
     pub fn authenticate(&self, username: &str, password: &str) -> Option<User> {
-        let users = self.users.read();
-        users
+        // Verify without the lock, which every authenticated request needs.
+        let user = self
+            .users
+            .read()
             .values()
-            .find(|u| u.username == username && Self::verify_password(password, &u.password_hash))
-            .cloned()
+            .find(|u| u.username == username)
+            .cloned()?;
+        Self::verify_password(password, &user.password_hash).then_some(user)
     }
 
     pub fn create_token(&self, user: &User, ttl_hours: u64) -> String {
@@ -591,6 +596,7 @@ impl UserStore {
         password: &str,
         role: Role,
     ) -> anyhow::Result<Option<UserView>> {
+        let password_hash = Self::hash_password(password)?;
         let _persistence = self.persistence.lock();
         let mut users = self.users.write();
         if users.values().any(|u| u.username == username) {
@@ -599,7 +605,7 @@ impl UserStore {
         let user = User {
             id: Uuid::new_v4().to_string(),
             username: username.to_owned(),
-            password_hash: Self::hash_password(password)?,
+            password_hash,
             role,
             must_change_password: false,
             session_version: 0,
@@ -614,13 +620,15 @@ impl UserStore {
         Ok(Some(UserView::from(&user)))
     }
 
-    /// Update a user's role and/or password. Returns `Ok(false)` if not found.
+    /// Update a user's role and/or password. Returns `Ok(false)` if not found
+    /// or if that would leave no admin, without which the server cannot start.
     pub fn update_user(
         &self,
         id: &str,
         role: Option<Role>,
         new_password: Option<&str>,
     ) -> anyhow::Result<bool> {
+        let new_hash = new_password.map(Self::hash_password).transpose()?;
         let _persistence = self.persistence.lock();
         let mut users = self.users.write();
         let Some(original) = users.get(id).cloned() else {
@@ -630,12 +638,16 @@ impl UserStore {
         let mut invalidate_sessions = false;
         if let Some(role) = role {
             if updated.role != role {
+                if Self::is_last_admin(&users, id) {
+                    warn!("Cannot demote the last admin account");
+                    return Ok(false);
+                }
                 updated.role = role;
                 invalidate_sessions = true;
             }
         }
-        if let Some(password) = new_password {
-            updated.password_hash = Self::hash_password(password)?;
+        if let Some(password_hash) = new_hash {
+            updated.password_hash = password_hash;
             updated.must_change_password = false;
             invalidate_sessions = true;
         }
@@ -656,22 +668,22 @@ impl UserStore {
         Ok(true)
     }
 
+    fn is_last_admin(users: &HashMap<String, User>, id: &str) -> bool {
+        let mut admins = users.values().filter(|user| user.role == Role::Admin);
+        admins.next().is_some_and(|admin| admin.id == id) && admins.next().is_none()
+    }
+
     /// Delete a user. Returns `Ok(false)` if not found or deleting the last admin.
     pub fn delete_user(&self, id: &str) -> anyhow::Result<bool> {
         let _persistence = self.persistence.lock();
         let mut users = self.users.write();
-        if let Some(u) = users.get(id) {
-            if u.role == Role::Admin {
-                let admin_count = users.values().filter(|x| x.role == Role::Admin).count();
-                if admin_count <= 1 {
-                    warn!("Cannot delete the last admin account");
-                    return Ok(false);
-                }
-            }
-        } else {
+        if Self::is_last_admin(&users, id) {
+            warn!("Cannot delete the last admin account");
             return Ok(false);
         }
-        let deleted = users.remove(id).expect("checked user exists");
+        let Some(deleted) = users.remove(id) else {
+            return Ok(false);
+        };
         if let Err(error) = self.persist_users_locked(&users) {
             users.insert(id.to_owned(), deleted);
             return Err(error);
@@ -1399,5 +1411,18 @@ mod tests {
             !store.verify_ws_ticket_claims(&ticket),
             "a connected WebSocket must be rejected when its JWT expires"
         );
+    }
+
+    #[test]
+    fn the_last_admin_keeps_its_role() {
+        let dir = tempdir().unwrap();
+        let store = UserStore::load_or_init(dir.path(), Some("secret".into())).unwrap();
+        let admin = store.all_users().remove(0).id;
+        assert!(!store.update_user(&admin, Some(Role::Viewer), None).unwrap());
+        // The server still starts with what is on disk.
+        UserStore::load_or_init(dir.path(), None).unwrap();
+
+        store.create_user("second", "secret", Role::Admin).unwrap();
+        assert!(store.update_user(&admin, Some(Role::Viewer), None).unwrap());
     }
 }

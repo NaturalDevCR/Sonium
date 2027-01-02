@@ -183,23 +183,69 @@ impl SyncBuffer {
     /// frame will hit the DAC. Unlike [`pop_ready`][Self::pop_ready], this does
     /// not apply the jitter-buffer `lead_us` lookahead.
     pub fn pop_due_exact(&mut self, now_server_us: i64) -> Option<PcmChunk> {
+        self.pop_due_within(now_server_us, 0)
+    }
+
+    /// Like [`pop_due_exact`][Self::pop_due_exact], but also accept a chunk
+    /// that is due up to `early_us` from now.
+    ///
+    /// Used while audio is already playing, so that a DAC running microseconds
+    /// ahead of the server clock does not open a gap between two chunks.
+    pub fn pop_due_within(&mut self, now_server_us: i64, early_us: i64) -> Option<PcmChunk> {
         self.drop_stale(now_server_us);
-        let front = self.chunks.front()?;
-        if front.playout_us <= now_server_us {
-            let chunk = self.chunks.pop_front().unwrap();
-            self.playout_error.record(now_server_us - chunk.playout_us);
-            self.buffered_samples = self
-                .buffered_samples
-                .saturating_sub(chunk.remaining_samples());
+        let due_us = self.next_playout_us()?;
+        if due_us <= now_server_us.saturating_add(early_us) {
+            let chunk = self.pop_front()?;
+            self.playout_error.record(now_server_us - due_us);
             Some(chunk)
         } else {
             None
         }
     }
 
-    /// Playout timestamp for the next queued chunk.
+    /// Discard all audio scheduled before `target_us`, cutting the chunk that
+    /// straddles it.  `current` is the partly played chunk, if any; it is put
+    /// back when some of it is still wanted.
+    ///
+    /// Returns the number of frames discarded.
+    pub fn skip_to(&mut self, current: Option<PcmChunk>, target_us: i64) -> usize {
+        if let Some(chunk) = current {
+            self.buffered_samples += chunk.remaining_samples();
+            self.chunks.push_front(chunk);
+        }
+        let channels = self.fmt.channels as usize;
+        let mut discarded = 0;
+        while let Some(front) = self.chunks.front_mut() {
+            let late_us = target_us - front.current_playout_us();
+            if late_us <= 0 {
+                break;
+            }
+            let late_frames = (late_us as i128 * self.fmt.rate as i128 / 1_000_000) as usize;
+            if late_frames < front.remaining_samples() / channels {
+                front.read_pos += late_frames * channels;
+                self.buffered_samples =
+                    self.buffered_samples.saturating_sub(late_frames * channels);
+                discarded += late_frames;
+                break;
+            }
+            discarded += front.remaining_samples() / channels;
+            self.pop_front();
+            self.stale_drop_count = self.stale_drop_count.saturating_add(1);
+        }
+        discarded
+    }
+
+    fn pop_front(&mut self) -> Option<PcmChunk> {
+        let chunk = self.chunks.pop_front()?;
+        self.buffered_samples = self
+            .buffered_samples
+            .saturating_sub(chunk.remaining_samples());
+        Some(chunk)
+    }
+
+    /// Playout timestamp for the next queued sample.
     pub fn next_playout_us(&self) -> Option<i64> {
-        self.chunks.front().map(|chunk| chunk.playout_us)
+        self.chunks.front().map(PcmChunk::current_playout_us)
     }
 
     fn drop_stale(&mut self, now_server_us: i64) {
@@ -209,7 +255,7 @@ impl SyncBuffer {
         let stale_threshold_us = self.target_buffer_us + 5_000_000;
 
         while let Some(front) = self.chunks.front() {
-            let end_us = front.playout_us + front.remaining_us();
+            let end_us = front.current_playout_us() + front.remaining_us();
             if end_us < now_server_us - stale_threshold_us {
                 let age_ms = (now_server_us - end_us) / 1000;
                 let dropped = self.chunks.pop_front().unwrap();
@@ -373,5 +419,55 @@ impl SyncBuffer {
             // underrun.  The buffer is holding audio that isn't due yet.
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+
+    fn buffer() -> SyncBuffer {
+        let fmt = SampleFormat::new(1_000, 16, 1);
+        let mut buffer = SyncBuffer::new(fmt);
+        for i in 0..3 {
+            let first = i * 10;
+            buffer.push(
+                PcmChunk::new(
+                    first * 1_000,
+                    (first as i16..first as i16 + 10).collect(),
+                    fmt,
+                ),
+                0,
+            );
+        }
+        buffer
+    }
+
+    #[test]
+    fn skip_to_cuts_inside_the_straddling_chunk() {
+        let mut buffer = buffer();
+        assert_eq!(buffer.skip_to(None, 14_000), 14);
+        assert_eq!(buffer.next_playout_us(), Some(14_000));
+        assert_eq!(buffer.buffer_depth_us(), 16_000);
+        let chunk = buffer.pop_due_exact(14_000).unwrap();
+        assert_eq!(chunk.samples[chunk.read_pos], 14);
+    }
+
+    #[test]
+    fn skip_to_keeps_the_wanted_part_of_the_current_chunk() {
+        let mut buffer = buffer();
+        let mut current = buffer.pop_due_exact(0).unwrap();
+        current.read_pos = 2;
+        assert_eq!(buffer.skip_to(Some(current), 5_000), 3);
+        assert_eq!(buffer.next_playout_us(), Some(5_000));
+        assert_eq!(buffer.buffer_depth_us(), 25_000);
+    }
+
+    #[test]
+    fn skip_to_past_the_end_empties_the_buffer() {
+        let mut buffer = buffer();
+        assert_eq!(buffer.skip_to(None, 1_000_000), 30);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.buffer_depth_us(), 0);
     }
 }

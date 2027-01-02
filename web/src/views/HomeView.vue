@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed } from 'vue';
 import { useServerStore } from '@/stores/server';
 import { useAuthStore } from '@/stores/auth';
-import { api } from '@/lib/api';
+import { api, clientLabel } from '@/lib/api';
+import NowPlaying from '@/components/NowPlaying.vue';
 import StreamBadge from '@/components/StreamBadge.vue';
 import VolumeControl from '@/components/VolumeControl.vue';
 import LevelMeter from '@/components/LevelMeter.vue';
@@ -11,9 +12,6 @@ import type { Client } from '@/lib/api';
 
 const store = useServerStore();
 const auth = useAuthStore();
-
-onMounted(() => store.init());
-onUnmounted(() => store.stopLiveUpdates());
 
 // ── Stats ────────────────────────────────────────────────────────────────
 const stats = computed(() => [
@@ -40,37 +38,65 @@ const groupedClients = computed(() =>
   })),
 );
 
-// ── Volume debounce ──────────────────────────────────────────────────────
-const pendingVolume = ref<Record<string, { volume: number; muted: boolean }>>({});
+// ── Volume ───────────────────────────────────────────────────────────────
+type Level = { volume: number; muted: boolean };
+
+const pendingVolume = ref<Record<string, Level>>({});
 const debounceTimers: Record<string, ReturnType<typeof setTimeout>> = {};
 
 function setVolume(clientId: string, volume: number, muted: boolean) {
-  pendingVolume.value[clientId] = { volume, muted };
+  const level = { volume, muted };
+  pendingVolume.value[clientId] = level;
   clearTimeout(debounceTimers[clientId]);
   debounceTimers[clientId] = setTimeout(async () => {
-    const v = pendingVolume.value[clientId];
-    if (!v) return;
-    delete pendingVolume.value[clientId];
-    await api.setVolume(clientId, v.volume, v.muted);
+    try {
+      await api.setVolume(clientId, volume, muted);
+      const client = store.clientsById[clientId];
+      if (client) Object.assign(client, level);
+    } finally {
+      // Keep a newer value that is still waiting to be sent.
+      if (pendingVolume.value[clientId]?.volume === volume && pendingVolume.value[clientId]?.muted === muted) {
+        delete pendingVolume.value[clientId];
+      }
+    }
   }, 120);
 }
 
-function clientVolume(clientId: string) {
-  return pendingVolume.value[clientId] ?? {
-    volume: store.clientsById[clientId]?.volume ?? 100,
-    muted: store.clientsById[clientId]?.muted ?? false,
-  };
+function clientVolume(clientId: string): Level {
+  const client = store.clientsById[clientId];
+  return pendingVolume.value[clientId] ?? { volume: client?.volume ?? 100, muted: client?.muted ?? false };
 }
 
-async function setGroupVolume(clients: Client[], volume: number, muted: boolean) {
-  await Promise.all(clients.map(c => api.setVolume(c.id, volume, muted)));
-  await store.loadAll();
+const average = (volumes: number[]) => volumes.reduce((sum, v) => sum + v, 0) / volumes.length;
+
+/** Levels when a group's slider started to move, so that rounding and the
+ *  ends of the range do not wear down the balance between its speakers. */
+const groupDrag: Record<string, { volumes: Record<string, number>; timer: ReturnType<typeof setTimeout> }> = {};
+
+/** Move the average to `volume`, keeping quieter speakers quieter. */
+function setGroupVolume(groupId: string, clients: Client[], volume: number) {
+  const volumes = groupDrag[groupId]?.volumes
+    ?? Object.fromEntries(clients.map(c => [c.id, clientVolume(c.id).volume]));
+  clearTimeout(groupDrag[groupId]?.timer);
+  groupDrag[groupId] = { volumes, timer: setTimeout(() => { delete groupDrag[groupId]; }, 1000) };
+
+  const from = average(Object.values(volumes));
+  for (const client of clients) {
+    const base = volumes[client.id] ?? from;
+    const next = volume <= from
+      ? (from > 0 ? base * volume / from : 0)
+      : 100 - (100 - base) * (100 - volume) / (100 - from);
+    setVolume(client.id, Math.round(next), clientVolume(client.id).muted);
+  }
 }
 
-function groupVolume(clients: Client[]) {
-  if (clients.length === 0) return { volume: 100, muted: false };
-  const avg = Math.round(clients.reduce((s, c) => s + c.volume, 0) / clients.length);
-  return { volume: avg, muted: clients.every(c => c.muted) };
+function setGroupMuted(clients: Client[], muted: boolean) {
+  for (const client of clients) setVolume(client.id, clientVolume(client.id).volume, muted);
+}
+
+function groupVolume(clients: Client[]): Level {
+  const levels = clients.map(c => clientVolume(c.id));
+  return { volume: Math.round(average(levels.map(l => l.volume))), muted: levels.every(l => l.muted) };
 }
 
 async function setGroupStream(groupId: string, streamId: string) {
@@ -118,7 +144,7 @@ async function createGroup() {
     </div>
 
     <!-- ── Loading Skeleton ───────────────────────────────────────────── -->
-    <div v-if="store.loading" class="space-y-3">
+    <div v-if="store.loading && store.groups.length === 0" class="space-y-3">
       <div v-for="i in 2" :key="i" class="glass p-5 space-y-4 animate-pulse">
         <div class="flex items-center gap-3">
           <div class="w-10 h-10 rounded-xl bg-white/[0.04]"></div>
@@ -159,6 +185,13 @@ async function createGroup() {
             </div>
           </div>
 
+          <NowPlaying
+            v-if="stream?.metadata"
+            :metadata="stream.metadata"
+            :playing="stream.status === 'playing'"
+            class="mt-3"
+          />
+
           <!-- Stream selector -->
           <div v-if="auth.isOperator" class="mt-3 flex items-center gap-2">
             <span class="mdi mdi-music-box text-slate-500 text-sm"></span>
@@ -179,8 +212,8 @@ async function createGroup() {
             :volume="groupVolume(clients).volume"
             :muted="groupVolume(clients).muted"
             :compact="true"
-            @update:volume="setGroupVolume(clients, $event, groupVolume(clients).muted)"
-            @update:muted="setGroupVolume(clients, groupVolume(clients).volume, $event)"
+            @update:volume="setGroupVolume(group.id, clients, $event)"
+            @update:muted="setGroupMuted(clients, $event)"
           />
         </div>
 
@@ -201,7 +234,7 @@ async function createGroup() {
                   class="status-dot shrink-0"
                   :class="client.status === 'connected' ? 'online' : 'offline'"
                 ></span>
-                <span class="text-sm font-medium text-slate-200 truncate">{{ client.hostname }}</span>
+                <span class="text-sm font-medium text-slate-200 truncate">{{ clientLabel(client) }}</span>
                 <span v-if="client.latency_ms" class="text-[10px] text-slate-500 font-mono">+{{ client.latency_ms }}ms</span>
                 <span v-if="client.status !== 'connected'" class="text-[10px] text-slate-600 italic">offline</span>
               </div>

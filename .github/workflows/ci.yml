@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, develop]
   pull_request:
@@ -74,7 +75,8 @@ jobs:
       - name: Home Assistant adapter contract tests
         run: >-
           python3 -m unittest tests/home_assistant/test_announcement.py
-          tests/home_assistant/test_group_mute.py -v
+          tests/home_assistant/test_group_mute.py
+          tests/home_assistant/test_now_playing.py -v
 
       - name: Phase 1 deployment smoke
         if: runner.os == 'Linux'

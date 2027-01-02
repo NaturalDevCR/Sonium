@@ -65,6 +65,11 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         recovery: Option<StreamRecovery>,
     },
+    /// The stream plays something else; `null` when that is no longer known.
+    StreamMetadata {
+        stream_id: String,
+        metadata: Option<crate::metadata::StreamMetadata>,
+    },
     StreamRestarted {
         stream_id: String,
     },

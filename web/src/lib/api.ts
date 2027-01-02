@@ -134,6 +134,21 @@ export interface StreamRecovery {
   retry_in_ms: number;
 }
 
+/** The name an operator gave the speaker, or the one it reports. */
+export const clientLabel = (client: Client) => client.display_name || client.hostname;
+
+/** What a stream is playing, if a source or integration published it. */
+export interface StreamMetadata {
+  title?:       string;
+  artist?:      string;
+  album?:       string;
+  artwork_url?: string;
+  duration_ms?: number;
+  /** Position at `position_updated_at`; it advances while the stream plays. */
+  position_ms?: number;
+  position_updated_at?: string;
+}
+
 export interface Stream {
   id:           string;
   display_name?: string | null;
@@ -148,6 +163,7 @@ export interface Stream {
   silence_on_idle: boolean;
   status:       StreamStatus;
   recovery?:    StreamRecovery | null;
+  metadata?:    StreamMetadata | null;
   eq_bands?:    EqBand[];
   eq_enabled?:  boolean;
 }
@@ -232,6 +248,7 @@ export type Event =
   | { type: 'group_renamed';       group_id: string; name: string }
   | { type: 'group_stream_changed';group_id: string; stream_id: string }
   | { type: 'stream_status';       stream_id: string; status: StreamStatus; recovery?: StreamRecovery | null }
+  | { type: 'stream_metadata';     stream_id: string; metadata: StreamMetadata | null }
   | { type: 'heartbeat';           uptime_s: number }
   | { type: 'stream_level';        stream_id: string; rms_db: number }
   | { type: 'stream_eq_changed';   stream_id: string; eq_bands: EqBand[]; enabled: boolean }
@@ -313,13 +330,17 @@ async function put(path: string, body: string, contentType = 'text/plain'): Prom
     body,
   });
   if (r.status === 401) handleUnauthorized();
-  if (!r.ok) throw new Error(`PUT ${path}: ${r.status}`);
+  if (!r.ok) throw new Error(await r.text().catch(() => '') || `PUT ${path}: ${r.status}`);
 }
 
 async function del(path: string): Promise<void> {
   const r = await fetch(`${BASE}${path}`, { method: 'DELETE', headers: authHeaders() });
   if (r.status === 401) handleUnauthorized();
-  if (!r.ok) throw new Error(`DELETE ${path}: ${r.status}`);
+  if (!r.ok) {
+    const msg = await r.text().catch(() => '') || `DELETE ${path}: ${r.status}`;
+    emitError(msg);
+    throw new Error(msg);
+  }
 }
 
 /** POST plain text body; returns the error message on 4xx/5xx, null on success. */
@@ -420,7 +441,9 @@ export const api = {
 
 export function subscribeEvents(
   onEvent: (e: Event) => void,
-  onClose?: () => void,
+  onOpen: () => void,
+  /** The connection failed or was lost; not called after unsubscribing. */
+  onClose: () => void,
 ): () => void {
   const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
   let ws: WebSocket | null = null;
@@ -432,19 +455,21 @@ export function subscribeEvents(
       if (cancelled) return;
 
       ws = new WebSocket(`${protocol}://${location.host}/api/events`, ticket);
+      ws.onopen = () => { if (!cancelled) onOpen(); };
       ws.onmessage = (msg) => {
+        if (cancelled) return;
         try {
           onEvent(JSON.parse(msg.data) as Event);
         } catch {
           console.warn('Failed to parse event:', msg.data);
         }
       };
-      ws.onclose = () => onClose?.();
+      ws.onclose = () => { if (!cancelled) onClose(); };
       ws.onerror = (e) => console.error('WS error', e);
     } catch (error) {
       if (!cancelled) {
         console.error('WS ticket error', error);
-        onClose?.();
+        onClose();
       }
     }
   })();

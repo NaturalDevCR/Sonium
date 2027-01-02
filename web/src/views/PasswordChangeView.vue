@@ -36,7 +36,8 @@ async function submit() {
       const msg = await r.text();
       throw new Error(msg || 'Failed to update password');
     }
-    await auth.validateSession();
+    // Changing a password ends every session of the user, including this one.
+    await auth.login(auth.user!.username, newPassword.value);
     router.push('/');
   } catch (e: any) {
     error.value = e.message || 'Update failed';

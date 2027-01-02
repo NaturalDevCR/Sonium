@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { useServerStore } from '@/stores/server';
 import { useAuthStore } from '@/stores/auth';
-import { api } from '@/lib/api';
+import { api, clientLabel } from '@/lib/api';
 import VolumeControl from '@/components/VolumeControl.vue';
 
 const store = useServerStore();
@@ -31,7 +31,6 @@ const getStreamColor = (streamId: string) => {
 };
 
 onMounted(() => {
-  store.init();
   window.addEventListener('resize', triggerRedraw);
   document.addEventListener('mousemove', handleMouseMove);
   document.addEventListener('mouseup', handleMouseUp);
@@ -39,7 +38,6 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  store.stopLiveUpdates();
   window.removeEventListener('resize', triggerRedraw);
   document.removeEventListener('mousemove', handleMouseMove);
   document.removeEventListener('mouseup', handleMouseUp);
@@ -276,7 +274,7 @@ const vFocus = { mounted: (el: HTMLInputElement) => el.focus() };
                   <span class="mdi mdi-speaker text-sm"></span>
                 </div>
                 <div class="min-w-0">
-                  <div class="text-xs font-semibold text-slate-200 truncate">{{ client.hostname }}</div>
+                  <div class="text-xs font-semibold text-slate-200 truncate">{{ clientLabel(client) }}</div>
                   <div class="text-[9px] text-slate-600">{{ client.remote_addr }}</div>
                 </div>
               </div>

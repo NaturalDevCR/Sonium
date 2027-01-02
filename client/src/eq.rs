@@ -24,8 +24,10 @@ impl BiquadState {
     fn from_band(band: &EqBand, sample_rate: u32) -> Self {
         use sonium_protocol::messages::FilterType;
 
-        let f0 = band.freq_hz as f32;
         let sr = sample_rate as f32;
+        // Filters are only stable between 0 Hz and half the sample rate. The
+        // same EQ may be used with a stream of a lower rate.
+        let f0 = (band.freq_hz as f32).clamp(10.0, sr * 0.49);
         let w0 = 2.0 * std::f32::consts::PI * f0 / sr;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
@@ -275,4 +277,33 @@ pub fn build_eq(
         return None;
     }
     Some(EqProcessor::new(bands, sample_rate, n_channels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sonium_protocol::messages::FilterType;
+
+    #[test]
+    fn bands_beyond_the_sample_rate_stay_stable() {
+        use FilterType::*;
+        for filter_type in [Peaking, HighPass, LowPass, LowShelf, HighShelf, Notch] {
+            for freq_hz in [0, 4_000, 15_000, u32::MAX] {
+                let band = EqBand {
+                    filter_type,
+                    freq_hz,
+                    gain_db: 0.0,
+                    q: 0.7,
+                    slope_db_per_oct: 48,
+                    enabled: true,
+                };
+                let mut eq = EqProcessor::new(&[band], 8_000, 1);
+                let mut pcm = vec![0i16; 8_000];
+                pcm[0] = 10_000;
+                eq.apply(&mut pcm);
+                let tail = pcm[4_000..].iter().map(|s| s.unsigned_abs()).max();
+                assert!(tail < Some(100), "{filter_type:?} at {freq_hz} Hz rings");
+            }
+        }
+    }
 }

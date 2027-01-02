@@ -2,8 +2,8 @@
 import { ref, computed, onMounted } from 'vue';
 import { useServerStore } from '@/stores/server';
 import { useAuthStore }   from '@/stores/auth';
-import { api }            from '@/lib/api';
-import type { ScanResult } from '@/lib/api';
+import { api, clientLabel } from '@/lib/api';
+import type { Client, ScanResult } from '@/lib/api';
 import VolumeControl      from '@/components/VolumeControl.vue';
 
 const store = useServerStore();
@@ -23,7 +23,7 @@ onMounted(async () => {
 const sortedClients = computed(() =>
   [...store.clients].sort((a, b) => {
     if (a.status !== b.status) return a.status === 'connected' ? -1 : 1;
-    return a.hostname.localeCompare(b.hostname);
+    return clientLabel(a).localeCompare(clientLabel(b));
   })
 );
 
@@ -55,6 +55,32 @@ function setVolume(clientId: string, volume: number, muted: boolean) {
   }, 120);
 }
 
+// ── Name ──────────────────────────────────────────────────────────────────
+const renaming = ref<{ id: string; name: string } | null>(null);
+const vFocus = { mounted: (el: HTMLInputElement) => el.select() };
+
+async function applyName() {
+  if (!renaming.value) return;
+  const { id, name } = renaming.value;
+  renaming.value = null;
+  // Without a name of its own, a speaker goes by its host name.
+  const display_name = name.trim() || null;
+  const client = store.clientsById[id];
+  if (!client || clientLabel(client) === display_name) return;
+  await api.setClientName(id, display_name);
+  client.display_name = display_name;
+}
+
+// ── Forget ────────────────────────────────────────────────────────────────
+const confirmForget = ref<Client | null>(null);
+
+async function forgetClient() {
+  if (!confirmForget.value) return;
+  const { id } = confirmForget.value;
+  confirmForget.value = null;
+  await api.deleteClient(id);
+  await store.loadAll();
+}
 
 // ── Latency ───────────────────────────────────────────────────────────────
 const latencyEditing = ref<Record<string, number>>({});
@@ -174,11 +200,35 @@ function groupName(groupId: string) {
 
             <!-- Client info -->
             <div class="min-w-0">
-              <p class="font-semibold truncate" style="font-size: 13.5px; color: var(--text-primary);">
-                {{ c.hostname }}
-              </p>
+              <div v-if="renaming?.id === c.id" class="flex items-center gap-1">
+                <input
+                  v-model="renaming.name"
+                  v-focus
+                  type="text"
+                  maxlength="64"
+                  :placeholder="c.hostname"
+                  aria-label="Speaker name"
+                  class="name-input"
+                  @keyup.enter="applyName"
+                  @keyup.escape="renaming = null"
+                />
+                <button @click="applyName" class="icon-btn-sm icon-btn-ok" title="Save name">
+                  <span class="mdi mdi-check text-xs"></span>
+                </button>
+                <button @click="renaming = null" class="icon-btn-sm" title="Cancel">
+                  <span class="mdi mdi-close text-xs"></span>
+                </button>
+              </div>
+              <div v-else class="flex items-center gap-1.5 min-w-0">
+                <p class="font-semibold truncate" style="font-size: 13.5px; color: var(--text-primary);">
+                  {{ clientLabel(c) }}
+                </p>
+                <button @click="renaming = { id: c.id, name: clientLabel(c) }" class="icon-btn-sm" title="Rename speaker">
+                  <span class="mdi mdi-pencil-outline text-xs"></span>
+                </button>
+              </div>
               <p class="truncate" style="font-size: 11.5px; color: var(--text-muted);">
-                {{ c.client_name }} · {{ c.os }} · {{ c.arch }}
+                <template v-if="clientLabel(c) !== c.hostname">{{ c.hostname }} · </template>{{ c.client_name }} · {{ c.os }} · {{ c.arch }}
               </p>
               <p class="truncate" style="font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); margin-top: 1px;">
                 {{ c.remote_addr }}
@@ -196,6 +246,14 @@ function groupName(groupId: string) {
             >
               {{ c.status === 'connected' ? 'Online' : 'Offline' }}
             </span>
+            <button
+              v-if="c.status !== 'connected'"
+              @click="confirmForget = c"
+              class="icon-btn-sm"
+              title="Forget speaker"
+            >
+              <span class="mdi mdi-delete-outline text-xs"></span>
+            </button>
           </div>
         </div>
 
@@ -339,10 +397,50 @@ function groupName(groupId: string) {
       </div>
     </section>
 
+
+    <!-- Forget confirmation -->
+    <Teleport to="body">
+      <div v-if="confirmForget" class="dialog-overlay" @click.self="confirmForget = null">
+        <div class="card-elevated p-5 w-full max-w-sm space-y-4 anim-scale-in" role="dialog" aria-modal="true">
+          <h3 style="font-family: var(--font-display); font-size: 16px; font-weight: 700; color: var(--text-primary);">
+            Forget {{ clientLabel(confirmForget) }}?
+          </h3>
+          <p style="font-size: 13px; color: var(--text-secondary);">
+            Its name, group, volume and latency are deleted. It starts over with the defaults if it connects again.
+          </p>
+          <div class="flex gap-2.5">
+            <button @click="confirmForget = null" class="btn-ghost flex-1 justify-center">Cancel</button>
+            <button @click="forgetClient" class="btn-danger flex-1 justify-center">Forget</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
 <style scoped>
+.name-input {
+  width: 180px;
+  min-width: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent-border);
+  color: var(--text-primary);
+  outline: none;
+}
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(2, 5, 10, 0.8);
+  backdrop-filter: blur(10px);
+}
 .page-title {
   font-family: var(--font-display);
   font-size: 22px;
