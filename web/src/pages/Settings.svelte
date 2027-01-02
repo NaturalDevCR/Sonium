@@ -2,7 +2,9 @@
   import { t } from '../lib/i18n.svelte'
   import { route } from '../lib/route.svelte'
   import Restart from '../ui/Restart.svelte'
+  import Backups from './Backups.svelte'
   import Config from './Config.svelte'
+  import Diagnostics from './Diagnostics.svelte'
   import Logs from './Logs.svelte'
   import System from './System.svelte'
   import Tuning from './Tuning.svelte'
@@ -10,6 +12,8 @@
 
   const PAGES = [
     ['', 'settings.system', System],
+    ['diagnostics', 'settings.diagnostics', Diagnostics],
+    ['backups', 'settings.backups', Backups],
     ['latency', 'settings.latency', Tuning],
     ['users', 'settings.users', Users],
     ['config', 'settings.config', Config],

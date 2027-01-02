@@ -49,6 +49,11 @@ music source -> sonium-server -> LAN -> sonium-client -> speaker
   stdout closes; `tcp://` sources reconnect; file and FIFO inputs reopen after
   producer disconnects or replacement; ffmpeg stderr is captured for
   diagnostics.
+- **Diagnostics**: what is wrong, the likely cause with its measurements, and what
+  to do about it; a one-minute check of a zone, clicks to compare speakers by
+  ear, and a support report without secrets.
+- **Backups**, daily and before changes, with a preview, a choice of what to
+  restore, and an automatic return if the server does not start with them.
 - **System/admin tooling**: dependency checks, raw TOML editing, log viewer with
   time filters, and restart requests when systemd permissions are installed.
 - **Multi-room sync foundation**: GroupSync, server-computed group offsets,
@@ -290,8 +295,7 @@ changes between releases.
 **Next focus:**
 - Validate `rtp_udp` and `rist` on real LAN/Wi-Fi hardware, then document safe
   profiles for default, low-latency, and recovery-heavy deployments.
-- Build operator-facing source diagnostics around ffmpeg stderr, stream state,
-  restart history, and likely next actions.
+- Tune the built-in diagnostics with real devices and networks.
 - Turn health telemetry into automatic buffer recommendations and safer
   auto-buffer behavior.
 - Harden config reload/restart flows and upgrade checks.

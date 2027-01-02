@@ -319,6 +319,25 @@ SONIUM_LOG=debug \
   sonium-server
 ```
 
+## Backups
+
+The server keeps backups in `backups/` next to `sonium.toml`: one every day (the
+last 14) and one before every change of the configuration or restore (the last
+10). Those made by hand or uploaded stay until you delete them. They are on the
+same disk as the server, so download one from *Settings → Backups* now and then.
+
+A backup contains the configuration, zones, speakers, sound and users. Sources
+may have passwords in their address, so keep the file in a safe place. Users are
+only in the download if you ask for them.
+
+Restoring shows what would change, lets you choose the parts, and happens when
+the server restarts. If it does not start with the restored files, the next
+start returns to those from before. This needs a service that is started again
+after a failure, as the one of the installer and the Docker example are.
+
+To move to another server, download a backup with its users, install Sonium
+there, and upload and restore it.
+
 ## Logs and Restart Behavior
 
 When installed under systemd, the admin UI can read recent service logs and

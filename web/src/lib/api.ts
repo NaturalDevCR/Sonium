@@ -296,6 +296,101 @@ export interface Spectrum {
   output: number[]
 }
 
+// ── Backups ───────────────────────────────────────────────────────────────
+
+export type BackupPart = 'config' | 'zones' | 'sound' | 'users'
+export type BackupReason = 'daily' | 'manual' | 'before_change' | 'before_restore' | 'imported'
+
+export interface Backup {
+  id: string
+  created_at: string
+  reason: BackupReason
+  sonium_version: string
+  size: number
+  parts: BackupPart[]
+  zones: number | null
+  speakers: number | null
+}
+
+export interface Backups {
+  backups: Backup[]
+  /** Will be restored when the server starts. */
+  pending: { id: string; created_at: string; parts: BackupPart[] } | null
+  last: {
+    at: string
+    outcome: 'restored' | 'rolled_back'
+    backup_created_at: string
+    parts: BackupPart[]
+    error?: string
+  } | null
+}
+
+export interface BackupChange {
+  kind: 'added' | 'removed' | 'changed'
+  what: 'setting' | 'source' | 'zone' | 'speaker' | 'source_eq' | 'preset' | 'user'
+  name: string
+  from?: string
+  to?: string
+  fields?: ('name' | 'source' | 'volume' | 'latency' | 'zone' | 'sound' | 'role' | 'password')[]
+}
+
+export interface PartPreview {
+  part: BackupPart
+  changed: boolean
+  changes: BackupChange[]
+  /** Why this part cannot be restored. */
+  error?: string
+}
+
+// ── Diagnostics ───────────────────────────────────────────────────────────
+
+export type FindingCode =
+  | 'late_audio'
+  | 'device_slow'
+  | 'out_of_sync'
+  | 'unstable_connection'
+  | 'dsp_failed'
+  | 'client_outdated'
+  | 'source_interrupted'
+  | 'source_failing'
+  | 'source_program_missing'
+  | 'source_not_permitted'
+  | 'source_path_missing'
+  | 'zone_without_source'
+  | 'disk_low'
+  | 'restart_pending'
+  | 'restore_rolled_back'
+
+export interface Finding {
+  code: FindingCode
+  severity: 'error' | 'warning'
+  subject: { kind: 'server' | 'source' | 'zone' | 'speaker'; id: string; name: string }
+  evidence: Record<string, string | number | boolean | null | undefined>
+}
+
+export interface SpeakerCheck {
+  id: string
+  name: string
+  zone_id: string
+  connected: boolean
+  stream_id: string | null
+  /** Reports with music, one every 2 seconds. */
+  intervals: number
+  late_intervals: number
+  device_intervals: number
+  jitter_ms: number
+  lowest_queue_ms: number
+  buffer_ms: number
+  error_ms: number
+  latency_ms: number
+  dsp: boolean
+}
+
+export interface Diagnosis {
+  findings: Finding[]
+  speakers: SpeakerCheck[]
+}
+
 // ── Events ────────────────────────────────────────────────────────────────
 
 export type Event =
@@ -379,6 +474,15 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
   throw new ApiError(response.status, message || `${response.status} ${response.statusText}`)
 }
 
+/** Downloads need the token as well, so a link is not enough. */
+async function download(path: string, name: string) {
+  const blob = await (await send('GET', path)).blob()
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(blob)
+  link.download = name
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000)
+}
 const json = async <T>(method: string, path: string, body?: unknown): Promise<T> =>
   (await send(method, path, body)).json()
 const done = async (method: string, path: string, body?: unknown): Promise<void> => {
@@ -473,6 +577,30 @@ export const api = {
 
   /** A short-lived permission to open the event stream. */
   ticket: () => post<{ ticket: string }>('/events/ticket', {}),
+
+  // ── Backups ─────────────────────────────────────────────────────────────
+  backups: () => get<Backups>('/backups'),
+  createBackup: () => post<Backup>('/backups', {}),
+  importBackup: (text: string) => post<Backup>('/backups/import', text),
+  downloadBackup: (id: string, users: boolean) =>
+    download(`${on('backups', id)}?users=${users}`, `sonium-backup-${id}.json`),
+  previewBackup: (id: string) => get<PartPreview[]>(on('backups', id) + '/preview'),
+  restoreBackup: (id: string, parts: BackupPart[]) =>
+    done('POST', on('backups', id) + '/restore', { parts }),
+  cancelRestore: () => del('/backups/restore'),
+  deleteBackup: (id: string) => del(on('backups', id)),
+
+  // ── Diagnostics ─────────────────────────────────────────────────────────
+  diagnose: () => get<Diagnosis>('/diagnostics'),
+  diagnoseZone: (id: string, seconds: number) =>
+    get<Diagnosis>(`${on('diagnostics/zones', id)}?seconds=${seconds}`),
+  playClicks: (client_ids: string[]) => post<{ id: string }>('/diagnostics/clicks', { client_ids }),
+  stopMedia: (id: string) => del(on('media', id)),
+  downloadReport: () =>
+    download(
+      '/diagnostics/report',
+      `sonium-report-${new Date().toISOString().slice(0, 16).replace(/[-:]/g, '')}.json`,
+    ),
 
   // ── System ──────────────────────────────────────────────────────────────
   systemInfo: () => get<SystemInfo>('/system/info'),

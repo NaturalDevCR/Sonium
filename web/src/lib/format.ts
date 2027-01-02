@@ -27,3 +27,10 @@ export const clientName = (c: { display_name?: string | null; hostname: string; 
 
 export const streamName = (s: { display_name?: string | null; id: string }) =>
   s.display_name || s.id
+
+/** In the time zone of the reader: 2 Jan 2027, 16:03 */
+export const date = (time: string, language: string): string =>
+  new Date(time).toLocaleString(language, { dateStyle: 'medium', timeStyle: 'short' })
+
+export const kilobytes = (bytes: number): string =>
+  bytes >= 1 << 20 ? `${(bytes / (1 << 20)).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} kB`

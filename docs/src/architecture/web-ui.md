@@ -44,7 +44,7 @@ web/src/
 | `/matrix` | operator | Zones and sources in one table |
 | `/sources` | operator, changes from admin | Sources and their equalizer |
 | `/sync` | operator | How exactly the speakers play together |
-| `/settings/…` | admin | System, latency, users, configuration file, log |
+| `/settings/…` | admin | System, diagnostics, backups, latency, users, configuration file, log |
 
 ## Live state
 

@@ -105,7 +105,9 @@ conditions to claim stable sub-millisecond or Sonos-class sync reliability.
 Radio streams and ffmpeg processes can fail for many reasons: server disconnects,
 HTTP stalls, codec changes, stderr-only failures, DNS issues, TLS errors, or
 upstream silence. Sonium now restarts `pipe://` sources and captures ffmpeg
-stderr, but it still needs a proper operator-facing source health view.
+stderr, and *Settings → Diagnostics* names missing programs, permissions and the
+last error of a source. Stalls without an error are only seen by their effect on
+the speakers.
 
 ### Safe configuration reloads
 
@@ -146,10 +148,8 @@ guaranteed.
 
 3. **Operator diagnostics**
 
-   - Surface ffmpeg stderr and child-process exit status in the admin UI.
-   - Add clearer stream health states: starting, playing, idle, recovering,
-     failed.
-   - Add troubleshooting panels that explain likely causes and next actions.
+   - Tune the thresholds of *Settings → Diagnostics* with real devices.
+   - Measure the offset of speakers with the microphone of a phone.
 
 4. **Config and restart flow**
 
@@ -163,7 +163,7 @@ guaranteed.
    - Design authenticated media and TLS profiles for routed deployments.
    - Harden and validate UDP ingress before treating UDP transports as safe
      beyond a trusted LAN.
-   - Expand account/config migration checks and secure backup guidance.
+   - Expand account/config migration checks.
 
 6. **Hardware validation**
 
