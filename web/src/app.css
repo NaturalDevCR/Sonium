@@ -1,0 +1,385 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/geist/wght.css';
+
+:root {
+  color-scheme: light;
+  --bg: #f5f5f6;
+  --panel: #ffffff;
+  --raised: #f4f4f5;
+  --line: #e4e4e8;
+  --ink: #111114;
+  --soft: #63636e;
+  --accent: #5b3df5;
+  --on-accent: #ffffff;
+  --accent-soft: #ebe7ff;
+  --good: #11804a;
+  --warn: #8f5a00;
+  --warn-soft: #fdf0d2;
+  --bad: #c41e3f;
+  --bad-soft: #fde7eb;
+  --shade: rgb(15 15 20 / 0.4);
+  --lift: 0 1px 2px rgb(15 15 20 / 0.05);
+  --float: 0 12px 40px -8px rgb(15 15 20 / 0.22), 0 2px 8px rgb(15 15 20 / 0.08);
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0b0b0e;
+  --panel: #141418;
+  --raised: #1f1f25;
+  --line: #2a2a32;
+  --ink: #f4f4f6;
+  --soft: #a0a0ad;
+  --accent: #9a86ff;
+  --on-accent: #0f0730;
+  --accent-soft: #251d4d;
+  --good: #3ecf8e;
+  --warn: #f5b942;
+  --warn-soft: #33270c;
+  --bad: #ff7d92;
+  --bad-soft: #3c1620;
+  --shade: rgb(0 0 0 / 0.65);
+  --lift: none;
+  --float: 0 16px 48px -8px rgb(0 0 0 / 0.7), 0 0 0 1px var(--line);
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-soft: var(--soft);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-good: var(--good);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --shadow-lift: var(--lift);
+  --shadow-float: var(--float);
+  --font-sans: 'Geist Variable', system-ui, sans-serif;
+}
+
+@layer base {
+  html {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    -webkit-text-size-adjust: 100%;
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    min-height: 100dvh;
+    font-size: 0.9375rem;
+    line-height: 1.45;
+  }
+  h1,
+  h2,
+  h3 {
+    font-weight: 600;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    text-wrap: balance;
+  }
+  h1 {
+    font-size: 1.625rem;
+    letter-spacing: -0.03em;
+  }
+  h2 {
+    font-size: 1.0625rem;
+  }
+  h3 {
+    font-size: 0.9375rem;
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  button,
+  [role='button'],
+  select,
+  summary,
+  label {
+    cursor: pointer;
+  }
+  :disabled {
+    cursor: not-allowed;
+  }
+  dialog {
+    box-shadow: var(--float);
+  }
+  dialog::backdrop {
+    background: var(--shade);
+    backdrop-filter: blur(3px);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    dialog[open] {
+      animation: rise 0.18s ease-out;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+    }
+  }
+}
+@keyframes rise {
+  from {
+    transform: translateY(10px) scale(0.98);
+  }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex min-h-9 items-center justify-center gap-2 rounded-lg border border-line bg-panel px-3.5 py-1 text-sm font-medium whitespace-nowrap text-ink shadow-lift select-none;
+    transition:
+      background 0.12s,
+      border-color 0.12s;
+  }
+  .btn:hover:not(:disabled, [aria-disabled='true']) {
+    background: var(--raised);
+  }
+  .btn:active:not(:disabled, [aria-disabled='true']) {
+    transform: scale(0.98);
+  }
+  /* The second keeps the focus. */
+  .btn:disabled,
+  .btn[aria-disabled='true'] {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+  .btn-primary {
+    @apply border-ink bg-ink text-bg;
+  }
+  .btn-primary:hover:not(:disabled, [aria-disabled='true']) {
+    background: color-mix(in oklab, var(--ink) 86%, var(--bg));
+  }
+  .btn-bad {
+    @apply text-bad;
+  }
+  .btn-quiet {
+    @apply border-transparent bg-transparent shadow-none;
+  }
+  .icon-btn {
+    @apply inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-soft;
+    transition: background 0.12s;
+  }
+  .icon-btn:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--ink) 9%, transparent);
+    color: var(--ink);
+  }
+  .icon-btn:disabled {
+    opacity: 0.35;
+  }
+  .input {
+    @apply min-h-9 w-full rounded-lg border border-line bg-panel px-3 py-1 text-sm text-ink shadow-lift;
+  }
+  @media (pointer: coarse) {
+    /* Smaller text makes iPhones zoom in. */
+    .input {
+      @apply min-h-11 text-base;
+    }
+    .btn {
+      @apply min-h-11;
+    }
+    .icon-btn {
+      @apply size-11;
+    }
+  }
+  .input:focus-visible {
+    outline-offset: -1px;
+  }
+  .input::placeholder {
+    color: var(--soft);
+  }
+  select.input {
+    appearance: none;
+    padding-right: 2.25rem;
+    background-image:
+      linear-gradient(45deg, transparent 50%, var(--soft) 50%),
+      linear-gradient(-45deg, transparent 50%, var(--soft) 50%);
+    background-position:
+      right 1.05rem center,
+      right 0.75rem center;
+    background-size: 0.32rem 0.32rem;
+    background-repeat: no-repeat;
+    text-overflow: ellipsis;
+  }
+  textarea.input {
+    min-height: 5rem;
+    padding-block: 0.5rem;
+  }
+  /* Wide content scrolls inside instead of widening the page. */
+  .grid > * {
+    min-width: 0;
+  }
+  .panel {
+    min-width: 0;
+    @apply rounded-xl border border-line bg-panel shadow-lift;
+  }
+  .label {
+    @apply text-sm font-medium text-soft;
+  }
+  .hint {
+    @apply text-sm text-soft;
+  }
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+  .tag {
+    @apply inline-flex items-center rounded-full bg-raised px-2 py-0.5 text-xs font-medium whitespace-nowrap text-soft;
+  }
+  /* Choices next to each other, one of which is active. */
+  .segments {
+    @apply inline-flex rounded-lg bg-raised p-0.5;
+  }
+  .segments > * {
+    @apply grid min-h-8 place-items-center rounded-md px-3 text-sm font-medium whitespace-nowrap text-soft;
+  }
+  .segments > [aria-pressed='true'] {
+    @apply bg-panel text-ink shadow-lift;
+  }
+  :root[data-theme='dark'] .segments > [aria-pressed='true'] {
+    background: var(--line);
+  }
+  .tabs {
+    @apply flex gap-5 overflow-x-auto border-b border-line;
+    scrollbar-width: none;
+  }
+  .tabs > a {
+    @apply relative flex min-h-11 shrink-0 items-center gap-2 text-sm font-medium text-soft;
+  }
+  .tabs > a:hover {
+    color: var(--ink);
+  }
+  .tabs > a:focus-visible {
+    outline-offset: -2px;
+  }
+  .tabs > a[aria-current='page'] {
+    color: var(--ink);
+  }
+  .tabs > a[aria-current='page']::after {
+    content: '';
+    @apply absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-accent;
+  }
+  .table {
+    @apply w-full border-collapse text-left;
+  }
+  .table th {
+    @apply border-b border-line px-3 py-2.5 text-xs font-medium whitespace-nowrap text-soft;
+  }
+  .table td {
+    @apply border-b border-line px-3 py-2 align-middle;
+  }
+  .table tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  .table tbody tr:hover {
+    background: color-mix(in oklab, var(--raised) 60%, transparent);
+  }
+
+  /* Browsers have colors of their own for it. */
+  progress {
+    appearance: none;
+    @apply block h-2 w-full overflow-hidden rounded-full border-0 bg-line;
+  }
+  progress::-webkit-progress-bar {
+    background: transparent;
+  }
+  progress::-webkit-progress-value {
+    background: var(--accent);
+  }
+  progress::-moz-progress-bar {
+    background: var(--accent);
+  }
+
+  input[type='range'] {
+    appearance: none;
+    width: 100%;
+    height: 1.5rem;
+    background: transparent;
+    cursor: pointer;
+  }
+  input[type='range']::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(
+      to right,
+      var(--slider-color, var(--ink)) var(--fill, 0%),
+      color-mix(in oklab, var(--ink) 18%, transparent) var(--fill, 0%)
+    );
+  }
+  input[type='range']::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background: color-mix(in oklab, var(--ink) 18%, transparent);
+  }
+  input[type='range']::-moz-range-progress {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--slider-color, var(--ink));
+  }
+  input[type='range']::-webkit-slider-thumb {
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    margin-top: -5px;
+    border-radius: 50%;
+    background: var(--slider-color, var(--ink));
+  }
+  input[type='range']::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--slider-color, var(--ink));
+  }
+  input[type='range']:disabled {
+    opacity: 0.5;
+  }
+  input[type='checkbox'],
+  input[type='radio'] {
+    accent-color: var(--accent);
+    width: 1.05rem;
+    height: 1.05rem;
+    flex: none;
+  }
+  input[type='checkbox'].switch {
+    appearance: none;
+    position: relative;
+    width: 2.25rem;
+    height: 1.25rem;
+    border-radius: 1rem;
+    background: color-mix(in oklab, var(--ink) 24%, transparent);
+    transition: background 0.15s;
+  }
+  input[type='checkbox'].switch::before {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 1rem;
+    height: 1rem;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+    transition: transform 0.15s;
+  }
+  input[type='checkbox'].switch:checked {
+    background: var(--accent);
+  }
+  input[type='checkbox'].switch:checked::before {
+    transform: translateX(1rem);
+  }
+}

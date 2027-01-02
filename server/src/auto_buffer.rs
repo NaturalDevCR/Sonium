@@ -3,7 +3,13 @@
 //! The buffer decides *when* a chunk is played, so every client of a stream has
 //! to use the same one to stay in sync. It therefore belongs to the stream:
 //! health reports from any client may move it, and it moves for all of them.
+//!
+//! Clients with speaker processing play earlier to make up for its latency, which
+//! costs them that much of the buffer. The stream therefore adds the highest
+//! latency of its listeners as a reserve, again for all of them.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,9 +26,22 @@ const QUIET_BEFORE_STEP_DOWN: Duration = Duration::from_secs(16);
 /// moment (they are sent every 2 s) say nothing about the new value.
 const SETTLE: Duration = Duration::from_secs(5);
 
+/// No processing needs more; a client that claims to must not stall the stream.
+const MAX_RESERVE_MS: u32 = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Parts {
+    /// Against the jitter of the network.
+    base_ms: u32,
+    /// For the speaker processing of the listeners.
+    reserve_ms: u32,
+}
+
 /// Playout buffer shared by every session that plays a stream.
 pub struct StreamBuffer {
-    ms: watch::Sender<u32>,
+    parts: watch::Sender<Parts>,
+    /// What the processing of every session's client needs, in ms.
+    needs: Mutex<HashMap<u64, u32>>,
     pace: Mutex<Pace>,
 }
 
@@ -35,7 +54,11 @@ struct Pace {
 impl StreamBuffer {
     pub fn new(ms: u32) -> Self {
         Self {
-            ms: watch::Sender::new(ms),
+            parts: watch::Sender::new(Parts {
+                base_ms: ms,
+                reserve_ms: 0,
+            }),
+            needs: Mutex::default(),
             pace: Mutex::new(Pace {
                 last_adjust: None,
                 last_problem: Instant::now(),
@@ -44,13 +67,68 @@ impl StreamBuffer {
     }
 
     pub fn ms(&self) -> u32 {
-        *self.ms.borrow()
+        let parts = *self.parts.borrow();
+        parts.base_ms.saturating_add(parts.reserve_ms)
+    }
+
+    fn base_ms(&self) -> u32 {
+        self.parts.borrow().base_ms
+    }
+
+    fn set_base_ms(&self, base_ms: u32) {
+        self.parts.send_modify(|parts| parts.base_ms = base_ms);
+    }
+
+    fn set_reserve_ms(&self, reserve_ms: u32) {
+        self.parts.send_if_modified(|parts| {
+            let changed = parts.reserve_ms != reserve_ms;
+            parts.reserve_ms = reserve_ms;
+            changed
+        });
+    }
+
+    /// Grows at once, because the client is short of time already. Shrinking can
+    /// wait until nobody hears it, see [`Self::settle`].
+    fn need(&self, session: u64, ms: u32) {
+        let mut needs = self.needs.lock();
+        needs.insert(session, ms);
+        let highest = needs.values().copied().max().unwrap_or(0);
+        if highest > self.parts.borrow().reserve_ms {
+            self.set_reserve_ms(highest);
+        }
+    }
+
+    fn join(&self, session: u64, ms: u32) {
+        let first = {
+            let mut needs = self.needs.lock();
+            let first = needs.is_empty();
+            needs.insert(session, ms);
+            first
+        };
+        if first {
+            self.set_reserve_ms(ms);
+        } else {
+            self.need(session, ms);
+        }
+    }
+
+    fn leave(&self, session: u64) {
+        self.needs.lock().remove(&session);
+    }
+
+    /// Nothing plays: give back what no listener needs any more.
+    fn settle(&self) {
+        let highest = self.needs.lock().values().copied().max().unwrap_or(0);
+        self.set_reserve_ms(highest);
     }
 }
 
 /// One session's view of the buffer it plays with.
 pub struct SessionBuffer {
-    source: Option<(Arc<StreamBuffer>, watch::Receiver<u32>)>,
+    session: u64,
+    /// Latency of the client's processing, rounded up.
+    need_ms: u32,
+    source: Option<(Arc<StreamBuffer>, watch::Receiver<Parts>)>,
     fallback_ms: u32,
     tuner: AutoBufferTuner,
 }
@@ -58,7 +136,10 @@ pub struct SessionBuffer {
 impl SessionBuffer {
     /// `buffer` is `None` while the session's stream does not exist.
     pub fn new(buffer: Option<Arc<StreamBuffer>>, cfg: &ServerConfig) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut this = Self {
+            session: NEXT.fetch_add(1, Ordering::Relaxed),
+            need_ms: 0,
             source: None,
             fallback_ms: cfg.server.audio.buffer_ms,
             tuner: AutoBufferTuner::from_config(cfg),
@@ -74,8 +155,12 @@ impl SessionBuffer {
                 return;
             }
         }
+        if let Some((old, _)) = self.source.take() {
+            old.leave(self.session);
+        }
         self.source = buffer.map(|buffer| {
-            let rx = buffer.ms.subscribe();
+            buffer.join(self.session, self.need_ms);
+            let rx = buffer.parts.subscribe();
             (buffer, rx)
         });
         self.tuner.listening_since = Instant::now();
@@ -85,6 +170,28 @@ impl SessionBuffer {
         self.source
             .as_ref()
             .map_or(self.fallback_ms, |(buffer, _)| buffer.ms())
+    }
+
+    /// The part of [`Self::ms`] that makes up for speaker processing.
+    pub fn reserve_ms(&self) -> u32 {
+        self.source
+            .as_ref()
+            .map_or(0, |(buffer, _)| buffer.parts.borrow().reserve_ms)
+    }
+
+    /// The client reported how long its speaker processing takes.
+    pub fn set_processing_latency(&mut self, latency_us: u32) {
+        self.need_ms = latency_us.div_ceil(1_000).min(MAX_RESERVE_MS);
+        if let Some((buffer, _)) = &self.source {
+            buffer.need(self.session, self.need_ms);
+        }
+    }
+
+    /// The stream stopped, so the buffer may shrink without anybody hearing it.
+    pub fn settle(&self) {
+        if let Some((buffer, _)) = &self.source {
+            buffer.settle();
+        }
     }
 
     /// Resolves when any client of the stream made the buffer move.
@@ -101,6 +208,14 @@ impl SessionBuffer {
     pub fn on_health(&mut self, report: &HealthReport) {
         if let Some((buffer, _)) = &self.source {
             self.tuner.on_health(report, buffer, Instant::now());
+        }
+    }
+}
+
+impl Drop for SessionBuffer {
+    fn drop(&mut self) {
+        if let Some((buffer, _)) = &self.source {
+            buffer.leave(self.session);
         }
     }
 }
@@ -178,7 +293,7 @@ impl AutoBufferTuner {
             return None;
         }
 
-        let current_ms = buffer.ms();
+        let current_ms = buffer.base_ms();
         let high_jitter = report.jitter_ms > (current_ms.saturating_mul(7) / 10).max(80);
         let low_jitter = report.jitter_ms < (current_ms.saturating_mul(35) / 100).max(40);
         let severe = report.underrun_count > 0
@@ -221,7 +336,7 @@ impl AutoBufferTuner {
             return None;
         }
         pace.last_adjust = Some(now);
-        buffer.ms.send_replace(next_ms);
+        buffer.set_base_ms(next_ms);
         Some(next_ms)
     }
 }
@@ -366,5 +481,72 @@ mod tests {
             t.on_health(&report(9, 0, 0), &buffer, start + secs(60)),
             None
         );
+    }
+
+    fn session(buffer: &Arc<StreamBuffer>) -> SessionBuffer {
+        SessionBuffer::new(Some(buffer.clone()), &ServerConfig::default())
+    }
+
+    #[test]
+    fn speaker_processing_moves_the_buffer_for_every_listener() {
+        let buffer = Arc::new(StreamBuffer::new(1000));
+        let (mut with_dsp, plain) = (session(&buffer), session(&buffer));
+        with_dsp.set_processing_latency(5_146);
+        assert_eq!((with_dsp.ms(), plain.ms()), (1006, 1006));
+        assert_eq!(plain.reserve_ms(), 6);
+
+        let mut longer = session(&buffer);
+        longer.set_processing_latency(20_000);
+        assert_eq!(plain.ms(), 1020);
+    }
+
+    #[test]
+    fn the_reserve_only_shrinks_while_nothing_plays() {
+        let buffer = Arc::new(StreamBuffer::new(1000));
+        let (mut with_dsp, plain) = (session(&buffer), session(&buffer));
+        with_dsp.set_processing_latency(5_146);
+        with_dsp.set_processing_latency(0);
+        assert_eq!(plain.ms(), 1006, "others would hear it");
+        plain.settle();
+        assert_eq!(plain.ms(), 1000);
+
+        with_dsp.set_processing_latency(5_146);
+        drop(with_dsp);
+        assert_eq!(plain.ms(), 1006);
+        plain.settle();
+        assert_eq!(plain.ms(), 1000);
+    }
+
+    #[test]
+    fn the_need_follows_a_client_to_another_stream() {
+        let (a, b) = (
+            Arc::new(StreamBuffer::new(1000)),
+            Arc::new(StreamBuffer::new(400)),
+        );
+        let mut client = session(&a);
+        client.set_processing_latency(5_146);
+        client.follow(Some(b.clone()));
+        assert_eq!(client.ms(), 406);
+        drop(client);
+        // Nobody listens any more, so the next one starts afresh.
+        assert_eq!(session(&a).ms(), 1000);
+    }
+
+    #[test]
+    fn a_wrong_report_cannot_stall_the_stream() {
+        let buffer = Arc::new(StreamBuffer::new(1000));
+        session(&buffer).set_processing_latency(u32::MAX);
+        assert_eq!(buffer.ms(), 1500);
+    }
+
+    #[test]
+    fn automatic_tuning_leaves_the_reserve_alone() {
+        let start = Instant::now();
+        let buffer = Arc::new(StreamBuffer::new(2400));
+        let mut client = session(&buffer);
+        client.set_processing_latency(6_000);
+        let next = tuner(start).on_health(&report(9, 0, 0), &buffer, start + secs(10));
+        assert_eq!(next, None, "already at the maximum");
+        assert_eq!(buffer.ms(), 2406);
     }
 }

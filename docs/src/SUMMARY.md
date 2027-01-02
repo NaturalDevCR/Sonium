@@ -17,6 +17,7 @@
 - [Overview](./architecture/overview.md)
 - [Workspace Layout](./architecture/workspace.md)
 - [Clock Synchronization](./architecture/sync.md)
+- [Speaker Processing](./architecture/dsp.md)
 - [Audio Pipeline](./architecture/pipeline.md)
 - [Real-Time Transport Migration Plan](./architecture/transport-migration-plan.md)
 - [TCP Baseline Profiles](./architecture/tcp-baseline-profiles.md)

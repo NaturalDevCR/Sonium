@@ -106,7 +106,12 @@ Returns all known clients (connected and disconnected).
     "group_id":         "default",
     "status":           "connected",
     "connected_at":     "2024-11-01T12:00:00Z",
-    "protocol_version": 2
+    "protocol_version": 2,
+    "dsp": {
+      "supported": true,
+      "enabled":   true,
+      "report":    { "revision": 3, "active": true, "latency_us": 5146, "sample_rate": 48000 }
+    }
   }
 ]
 ```
@@ -140,6 +145,47 @@ Move a client to a different group.
 ```
 
 Returns `204 No Content`.
+
+#### `GET /api/clients/{id}/dsp`
+
+The [speaker processing](../architecture/dsp.md) of a client: the same object as
+in the list, plus the complete `settings`.
+
+#### `PUT /api/clients/{id}/dsp`
+
+Replace it. Settings that are left out get their default value. Returns the
+result like `GET`, or `400` with the name of a setting that is out of range.
+
+```json
+{
+  "enabled": true,
+  "settings": {
+    "eq": { "bands": [
+      { "enabled": true, "kind": "bell", "freq": 63, "gain_db": -5, "q": 4 }
+    ] },
+    "speaker": { "crossover": { "high_pass": { "enabled": true, "freq": 80, "slope_db_per_oct": 24 } } }
+  }
+}
+```
+
+#### `GET /api/dsp/presets`
+
+The presets: `[{ "id": "bar", "name": "Bar", "builtin": true, "settings": { … } }]`.
+They hold a sound, not what belongs to a loudspeaker: keep `speaker` and
+`bypass` of the client when you apply one.
+
+#### `POST /api/dsp/presets`
+
+Save `{ "name": "Evening", "settings": { … } }`. An own preset with the same
+name is replaced. Returns the preset.
+
+#### `DELETE /api/dsp/presets/{id}`
+
+Delete an own preset. Returns `204 No Content`.
+
+Band kinds: `bell`, `low_shelf`, `high_shelf`, `notch`, `low_pass`, `high_pass`
+and `all_pass`. `supported` is `false` for clients older than this feature; the
+settings are kept until an updated one connects.
 
 ---
 
@@ -211,6 +257,7 @@ Events are newline-delimited JSON objects with a `type` discriminant:
 { "type": "client_disconnected", "client_id": "living-room-pi-1" }
 { "type": "volume_changed",      "client_id": "living-room-pi-1", "volume": 80, "muted": false }
 { "type": "latency_changed",     "client_id": "living-room-pi-1", "latency_ms": 50 }
+{ "type": "client_dsp_changed",  "client_id": "living-room-pi-1", "dsp": { "supported": true, "enabled": true, "report": null } }
 { "type": "client_group_changed","client_id": "living-room-pi-1", "group_id": "kitchen" }
 ```
 
@@ -221,6 +268,29 @@ Events are newline-delimited JSON objects with a `type` discriminant:
 { "type": "group_deleted",       "group_id": "kitchen" }
 { "type": "group_stream_changed","group_id": "kitchen", "stream_id": "spotify" }
 ```
+
+### Levels of the speaker processing
+
+A client measures only while somebody watches. To watch one, send a message over
+the same WebSocket; `null` stops it, and so does closing the connection:
+
+```json
+{ "type": "watch_dsp", "client_id": "living-room-pi-1" }
+```
+
+About twelve times a second, when the audio they describe is heard, there is
+then an event for this connection alone:
+
+```json
+{ "type": "dsp_meters", "client_id": "living-room-pi-1",
+  "meters": { "input_peak_db": -19.0, "output_peak_db": -14.4, "momentary_lufs": -21.6,
+              "short_term_lufs": -21.6, "agc_gain_db": 6.0, "eq_change_db": [0], "eq_level_db": [-38.2],
+              "band_reduction_db": [0, 0.3, 0.8, 1.5], "limiter_reduction_db": 0 },
+  "spectrum": { "input": [-62.5, …], "output": [-60.0, …], …, "correlation": 0.9 } }
+```
+
+Each spectrum has 121 points from 20 Hz to 20 kHz on a logarithmic scale.
+Without audio there are no events. Repeat the message after a new connection.
 
 ### Stream events
 
@@ -288,6 +358,79 @@ synchronized stream with an optional temporary volume and switch back after the
 audio and their buffer have played out. A newer request supersedes an older one
 per client, and `PATCH /api/groups/{id}/stream` interrupts media on that group.
 WebSocket events: `media_started {media}` and `media_finished {media_id, client_ids}`.
+
+## Backups
+
+Requires the `admin` role. A backup is one JSON file with the configuration,
+the saved state (zones, speakers, sound) and the users.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/backups` | `{backups, pending, last}`: newest first, what the next start restores, and how the last restore went |
+| `POST` | `/api/backups` | Create one now → `201` |
+| `POST` | `/api/backups/import` | The body is a downloaded backup → `201`, or `422` if it is not one |
+| `GET` | `/api/backups/{id}?users=true` | Download it. Without `users=true` the accounts are left out |
+| `GET` | `/api/backups/{id}/preview` | What restoring would change: `[{part, changed, changes, error?}]` |
+| `POST` | `/api/backups/{id}/restore` | Body `{"parts": ["config", "zones", "sound", "users"]}` → `202`. Happens at the next start |
+| `DELETE` | `/api/backups/restore` | Do not restore after all → `204` |
+| `DELETE` | `/api/backups/{id}` | Delete it → `204` |
+
+Restoring `users` ends all sessions.
+
+## Diagnostics
+
+Requires the `admin` role.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/diagnostics` | `{window_s, findings, speakers}` about the last 10 minutes |
+| `GET` | `/api/diagnostics/zones/{id}?seconds=60` | `{findings, speakers}` of one zone and a shorter time |
+| `POST` | `/api/diagnostics/clicks` | Body `{"client_ids": ["…"], "volume": 0-100?}`: one click per second, twelve times, in place of the music → `201`. Stop it with `DELETE /api/media/{id}` |
+| `GET` | `/api/diagnostics/report` | A file for support, without passwords, keys, addresses or log |
+
+A finding is `{code, severity, subject: {kind, id, name}, evidence}`, where the
+evidence are the measurements that led to it. Codes: `late_audio`,
+`device_slow`, `out_of_sync`, `unstable_connection`, `dsp_failed`,
+`client_outdated`, `source_interrupted`, `source_failing`,
+`source_program_missing`, `source_not_permitted`, `source_path_missing`,
+`zone_without_source`, `disk_low`, `restart_pending`, `restore_rolled_back`.
+Causes are likely, not certain. The history is in memory and begins again when
+the server restarts.
+
+## Playbacks (music from other applications)
+
+An application such as Music Assistant can play its own music on any set of
+clients. Unlike one-shot media, a playback is a full source: announcements play
+on top of it, and clients can join or leave without interrupting the others.
+Zones are not changed; when the playback ends, its clients return to the source
+of their group. Writing requires the `operator` or `admin` role (`GET` needs
+`viewer`) and the server must have `ffmpeg` installed.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/playbacks` | Active playbacks |
+| `POST` | `/api/playbacks` | Body `{"url": "http(s)://…", "client_ids": ["…"], "name": "…"?}` → `202` with `{id, name, url, client_ids, status, elapsed_ms}` |
+| `PATCH` | `/api/playbacks/{id}/clients` | Body `{"add": [], "remove": []}` → `204` |
+| `DELETE` | `/api/playbacks/{id}` | Stop it → `204` |
+
+`status` is `starting` until the first audio is decoded; until then the clients
+keep playing what they did, so a failing URL interrupts nothing. `elapsed_ms` is
+how much listeners have heard: `null` while starting, and negative while the
+first audio is still buffered. A client plays one playback at a time: a newer
+one takes it over once it has audio. Choosing a source for a group
+(`PATCH /api/groups/{id}/stream`) takes its clients out of their playback, and a
+playback without clients ends.
+
+The audio travels on a temporary stream with the ID of the playback
+(`"temporary": true` in `GET /api/streams`), which cannot be selected as the
+source of a group. Use `PUT /api/streams/{id}/metadata` to publish what it
+plays. `playback_id` in `GET /api/clients` tells which playback a client plays.
+
+WebSocket events: `stream_added {stream}`, `playback_started {playback}`,
+`client_playback_changed {client_id, playback_id}` (`null` when the client
+returned to its group), `playback_finished {playback_id, error?}` and
+`stream_removed {stream_id}`. At the end, `playback_finished` comes before the
+clients return.
 
 `PATCH /api/clients/{id}/latency` semantics (0.1.93+): positive `latency_ms`
 makes the client play earlier (delay = `buffer_ms − latency_ms`), matching

@@ -5,14 +5,16 @@ use axum::{
     Router,
 };
 use rust_embed::RustEmbed;
-use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::info;
 
 use crate::metrics;
-use sonium_control::{api, auth_api, config_api, system_api, ServerState, UserStore};
+use sonium_control::backup::BackupStore;
+use sonium_control::diagnostics_api::DiagnosticsState;
+use sonium_control::{
+    api, auth_api, backup_api, config_api, diagnostics_api, system_api, ServerState, UserStore,
+};
 
 /// Embedded web UI — built from `web/dist/` at compile time.
 #[derive(RustEmbed)]
@@ -22,20 +24,33 @@ struct WebAssets;
 pub async fn run(
     state: Arc<ServerState>,
     auth: Arc<UserStore>,
-    config_path: PathBuf,
+    backups: Arc<BackupStore>,
+    loaded_config: Option<String>,
     reload_tx: Option<mpsc::Sender<config_api::ReloadRequest>>,
-    addr: SocketAddr,
+    listener: tokio::net::TcpListener,
 ) -> anyhow::Result<()> {
     let config_state = config_api::ConfigApiState {
-        config_path,
+        backups: backups.clone(),
         auth: auth.clone(),
         reload_tx,
     };
 
     let app = Router::new()
-        .nest("/api", api::router(state))
+        .nest("/api", api::router(state.clone()))
         .nest("/api", auth_api::router(auth.clone()))
         .nest("/api", config_api::router(config_state))
+        .nest("/api", backup_api::router(backups.clone(), auth.clone()))
+        .nest(
+            "/api",
+            diagnostics_api::router(
+                DiagnosticsState {
+                    state,
+                    backups,
+                    loaded_config,
+                },
+                auth.clone(),
+            ),
+        )
         .nest("/api", system_api::router(auth.clone()))
         .route("/health", get(|| async { "ok" }))
         .route("/metrics", get(metrics_handler))
@@ -44,8 +59,7 @@ pub async fn run(
         // including the api::router middleware that guards read/write endpoints.
         .layer(axum::Extension(auth));
 
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    info!("Control API + Web UI on http://{addr}");
+    info!("Control API + Web UI on http://{}", listener.local_addr()?);
     axum::serve(listener, app).await?;
     Ok(())
 }

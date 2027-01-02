@@ -1,0 +1,39 @@
+{
+  "manifest": {
+    "name": "Sonium",
+    "description": "Play in sync on the speakers of a Sonium multiroom server."
+  },
+  "config_entries": {
+    "host": {
+      "label": "Address",
+      "description": "Hostname or IP address of the Sonium server."
+    },
+    "port": {
+      "label": "Port",
+      "description": "Port of the Sonium web interface, 1711 by default."
+    },
+    "username": {
+      "label": "Username",
+      "description": "A Sonium account with the operator role."
+    },
+    "password": {
+      "label": "Password",
+      "description": "The password of this account. Leave it empty to keep the saved one."
+    },
+    "ssl": {
+      "label": "Use HTTPS",
+      "description": "Switch this on if you reach Sonium through a proxy with a certificate."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect to Sonium",
+      "description": "Every speaker of the server becomes a player. Speakers you group here play together without changing your zones in Sonium."
+    }
+  },
+  "errors": {
+    "connect_failed": "Could not connect to Sonium at {0}: {1}",
+    "login_failed": "Sonium does not accept this username and password.",
+    "operator_required": "This Sonium account may only look. Use one with the operator role."
+  }
+}

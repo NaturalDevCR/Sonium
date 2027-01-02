@@ -35,9 +35,12 @@ pub fn router(state: AppState) -> Router {
     let read_routes = Router::new()
         .route("/status", get(get_status))
         .route("/clients", get(get_clients))
+        .route("/clients/:id/dsp", get(get_client_dsp))
+        .route("/dsp/presets", get(get_dsp_presets))
         .route("/groups", get(get_groups))
         .route("/streams", get(get_streams))
         .route("/media", get(get_media))
+        .route("/playbacks", get(get_playbacks))
         .route("/events/ticket", post(post_ws_ticket))
         .layer(middleware::from_fn(require_viewer));
 
@@ -49,6 +52,9 @@ pub fn router(state: AppState) -> Router {
     let write_routes = Router::new()
         .route("/clients/:id/volume", patch(patch_volume))
         .route("/clients/:id/latency", patch(patch_latency))
+        .route("/clients/:id/dsp", put(put_client_dsp))
+        .route("/dsp/presets", post(post_dsp_preset))
+        .route("/dsp/presets/:id", delete(delete_dsp_preset))
         .route("/clients/:id/observability", patch(patch_observability))
         .route("/clients/:id/group", patch(patch_client_group))
         .route("/clients/:id/name", patch(patch_client_name))
@@ -64,6 +70,9 @@ pub fn router(state: AppState) -> Router {
         .route("/groups/:id/stream", patch(patch_group_stream))
         .route("/media/play", post(post_media_play))
         .route("/media/:id", delete(delete_media))
+        .route("/playbacks", post(post_playback))
+        .route("/playbacks/:id", delete(delete_playback))
+        .route("/playbacks/:id/clients", patch(patch_playback_clients))
         .route("/server/transport", get(get_transport))
         .route("/server/transport", patch(patch_transport))
         .route("/discover/scan", get(get_discover_scan))
@@ -190,6 +199,76 @@ async fn patch_latency(
     Json(body): Json<LatencyBody>,
 ) -> Response {
     if s.set_latency(&id, body.latency_ms) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+#[derive(Serialize)]
+struct ClientDspView {
+    #[serde(flatten)]
+    dsp: crate::dsp::ClientDsp,
+    settings: sonium_protocol::messages::DspSettings,
+}
+
+impl From<crate::dsp::ClientDsp> for ClientDspView {
+    fn from(dsp: crate::dsp::ClientDsp) -> Self {
+        Self {
+            settings: (*dsp.settings).clone(),
+            dsp,
+        }
+    }
+}
+
+async fn get_client_dsp(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    match s.get_client(&id) {
+        Some(client) => Json(ClientDspView::from(client.dsp)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Settings that are left out get their default value.
+#[derive(Deserialize)]
+struct ClientDspBody {
+    enabled: bool,
+    #[serde(default)]
+    settings: sonium_protocol::messages::DspSettings,
+}
+
+async fn put_client_dsp(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ClientDspBody>,
+) -> Response {
+    if let Err(error) = body.settings.validate() {
+        return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
+    }
+    match s.set_client_dsp(&id, body.enabled, body.settings) {
+        Some(dsp) => Json(ClientDspView::from(dsp)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn get_dsp_presets(State(s): State<AppState>) -> Response {
+    Json(s.dsp_presets()).into_response()
+}
+
+#[derive(Deserialize)]
+struct DspPresetBody {
+    name: String,
+    settings: sonium_protocol::messages::DspSettings,
+}
+
+async fn post_dsp_preset(State(s): State<AppState>, Json(body): Json<DspPresetBody>) -> Response {
+    match s.save_dsp_preset(&body.name, body.settings) {
+        Ok(preset) => Json(preset).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+    }
+}
+
+async fn delete_dsp_preset(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    if s.delete_dsp_preset(&id) {
         StatusCode::NO_CONTENT.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
@@ -582,6 +661,122 @@ async fn delete_media(State(s): State<AppState>, Path(id): Path<String>) -> Resp
     }
 }
 
+// ── Playbacks (music of another application) ──────────────────────────────
+
+async fn get_playbacks(State(s): State<AppState>) -> impl IntoResponse {
+    Json(s.all_playbacks())
+}
+
+#[derive(Deserialize)]
+struct PlaybackBody {
+    url: String,
+    client_ids: Vec<String>,
+    /// Shown as the source of these speakers.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Play the audio at a URL on some speakers until it ends, instead of what
+/// their zone plays. Announcements still play on top of it.
+async fn post_playback(State(s): State<AppState>, Json(body): Json<PlaybackBody>) -> Response {
+    const MAX_NAME_CHARS: usize = 64;
+    if let Err(e) = crate::media::validate_media_url(&body.url) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
+    let name = body.name.as_deref().unwrap_or_default().trim();
+    if name.chars().count() > MAX_NAME_CHARS {
+        let message = format!("name must be at most {MAX_NAME_CHARS} characters long");
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    if body.client_ids.is_empty() {
+        return (StatusCode::BAD_REQUEST, "client_ids is required").into_response();
+    }
+    if let Some(response) = unknown_client(&s, &body.client_ids) {
+        return response;
+    }
+    let mut client_ids: Vec<String> = Vec::new();
+    for client_id in body.client_ids {
+        if !client_ids.contains(&client_id) {
+            client_ids.push(client_id);
+        }
+    }
+
+    let Some(backend) = s.playback_backend() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "playback is not available on this server",
+        )
+            .into_response();
+    };
+    let (respond_to, response) = tokio::sync::oneshot::channel();
+    let request = crate::playback::PlaybackRequest {
+        url: body.url.trim().to_owned(),
+        name: if name.is_empty() { "Playback" } else { name }.to_owned(),
+        client_ids,
+        respond_to,
+    };
+    if backend.send(request).await.is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "playback worker is not running",
+        )
+            .into_response();
+    }
+    match response.await {
+        Ok(Ok(playback)) => (StatusCode::ACCEPTED, Json(playback)).into_response(),
+        Ok(Err(e)) => (StatusCode::UNPROCESSABLE_ENTITY, e).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "playback worker did not respond",
+        )
+            .into_response(),
+    }
+}
+
+fn unknown_client(s: &AppState, client_ids: &[String]) -> Option<Response> {
+    let unknown = client_ids.iter().find(|id| s.get_client(id).is_none())?;
+    Some(
+        (
+            StatusCode::NOT_FOUND,
+            format!("client not found: {unknown}"),
+        )
+            .into_response(),
+    )
+}
+
+#[derive(Deserialize)]
+struct PlaybackClientsBody {
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+/// Add or remove speakers while the others keep playing.
+async fn patch_playback_clients(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PlaybackClientsBody>,
+) -> Response {
+    if let Some(response) = unknown_client(&s, &body.add) {
+        return response;
+    }
+    if s.update_playback_clients(&id, &body.add, &body.remove) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "playback not found").into_response()
+    }
+}
+
+/// Stop a playback; its speakers return to what their zone plays.
+async fn delete_playback(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    if s.end_playback(&id, None) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "playback not found").into_response()
+    }
+}
+
 // ── WebSocket events ──────────────────────────────────────────────────────
 // ── Announcements ────────────────────────────────────────────────────────
 
@@ -711,6 +906,14 @@ async fn ws_handler(
         .on_upgrade(move |socket| handle_ws(socket, s, auth, admitted))
 }
 
+/// What a browser may ask for over the WebSocket.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsRequest {
+    /// Send the levels of the speaker processing of this client, or of none.
+    WatchDsp { client_id: Option<String> },
+}
+
 async fn handle_ws(
     mut socket: axum::extract::ws::WebSocket,
     state: AppState,
@@ -723,8 +926,12 @@ async fn handle_ws(
     let mut rx = state.events().subscribe();
     let mut session_check = tokio::time::interval(Duration::from_secs(1));
     session_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut watch: Option<crate::meters::MeterWatch> = None;
+    // Levels of audio that is not heard yet.
+    let mut readings = std::collections::VecDeque::<crate::meters::Reading>::new();
 
     loop {
+        let due = readings.front().map(|reading| reading.due);
         tokio::select! {
             _ = session_check.tick() => {
                 if !auth.verify_ws_ticket_claims(&admitted) {
@@ -756,8 +963,29 @@ async fn handle_ws(
                 }
             }
             msg = socket.recv() => {
-                // Close or error from client
-                if msg.is_none() { break; }
+                match msg {
+                    None => break,
+                    Some(Ok(WsMsg::Text(text))) => {
+                        if let Ok(WsRequest::WatchDsp { client_id }) = serde_json::from_str(&text) {
+                            readings.clear();
+                            watch = client_id.map(|id| state.meters().watch(&id));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            reading = async { watch.as_mut().unwrap().next().await }, if watch.is_some() => {
+                // More than any buffer holds.
+                if readings.len() < 512 {
+                    readings.push_back(reading);
+                }
+            }
+            () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                if let Some(reading) = readings.pop_front() {
+                    if socket.send(WsMsg::Text(reading.json.to_string())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     }

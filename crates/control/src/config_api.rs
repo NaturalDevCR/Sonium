@@ -4,13 +4,12 @@
 //!   GET  /api/config/raw   — return current TOML as text
 //!   PUT  /api/config/raw   — write new TOML (validates before saving)
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Request, State},
+    extract::State,
     http::{header, StatusCode},
-    middleware::{self, Next},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
@@ -18,12 +17,14 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::auth::{Claims, UserStore};
-use crate::auth_api::AuthUser;
+use crate::auth::UserStore;
+use crate::auth_api::require_admin_auth;
+use crate::backup::BackupStore;
+use crate::backup_api::blocking;
 
 #[derive(Clone)]
 pub struct ConfigApiState {
-    pub config_path: PathBuf,
+    pub backups: Arc<BackupStore>,
     pub auth: Arc<UserStore>,
     pub reload_tx: Option<mpsc::Sender<ReloadRequest>>,
 }
@@ -51,28 +52,6 @@ pub fn router(state: ConfigApiState) -> Router {
             require_admin_auth,
         ))
         .with_state(state)
-}
-
-async fn require_admin_auth(
-    State(store): State<Arc<UserStore>>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let token = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "));
-
-    let claims: Option<Claims> = token.and_then(|t| store.verify_token(t));
-    match claims {
-        Some(c) if c.role == "admin" => {
-            req.extensions_mut().insert(AuthUser(c));
-            next.run(req).await
-        }
-        Some(_) => (StatusCode::FORBIDDEN, "admin role required").into_response(),
-        None => (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response(),
-    }
 }
 
 async fn post_config_validate(body: String) -> Response {
@@ -116,7 +95,7 @@ fn validate_config_body(body: &str) -> Result<(), Box<Response>> {
 }
 
 async fn get_config_raw(State(s): State<ConfigApiState>) -> Response {
-    match std::fs::read_to_string(&s.config_path) {
+    match std::fs::read_to_string(s.backups.config_path()) {
         Ok(content) => (
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
             content,
@@ -136,12 +115,13 @@ async fn put_config_raw(State(s): State<ConfigApiState>, body: String) -> Respon
         return *response;
     }
 
-    match crate::persistence::replace_contents(&s.config_path, body.as_bytes()) {
-        Ok(_) => {
-            tracing::info!(path = %s.config_path.display(), "Config file updated via API");
+    match blocking(&s.backups, move |store| store.write_config(&body)).await {
+        Ok(Ok(())) => {
+            tracing::info!(path = %s.backups.config_path().display(), "Config file updated via API");
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(response) => response.into_response(),
     }
 }
 
@@ -193,7 +173,7 @@ mod tests {
         let auth = UserStore::load_or_init(directory.path(), Some("admin-password".into()))
             .expect("create test auth store");
         let state = ConfigApiState {
-            config_path: config_path.clone(),
+            backups: Arc::new(BackupStore::new(&config_path)),
             auth,
             reload_tx: None,
         };

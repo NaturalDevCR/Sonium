@@ -96,6 +96,39 @@ class NowPlayingTests(unittest.TestCase):
             self.assertIsNone(player.media_image_url)
             self.assertEqual(player.media_content_id, client.media_url)
 
+    def test_shows_what_another_application_plays(self) -> None:
+        data = self.coordinator.data
+        data.clients["tv"] = SoniumClient.from_dict({"id": "tv", "hostname": "tv", "status": "connected"})
+        data.groups["default"].client_ids.append("tv")
+        data.streams["radio"].status = "idle"
+
+        def event(type: str, **fields) -> None:
+            SoniumCoordinator._apply_event(self.coordinator, {"type": type, **fields})
+
+        stream = {"id": "play-1", "display_name": "Music Assistant", "temporary": True}
+        event("stream_added", stream=stream)
+        event("client_playback_changed", client_id="pi", playback_id="play-1")
+        event("stream_status", stream_id="play-1", status="playing")
+        event("stream_metadata", stream_id="play-1", metadata={"title": "Blue in Green"})
+        self.assertEqual(self.speaker.media_title, "Blue in Green")
+        self.assertEqual(self.speaker.state, "playing")
+        # the other speaker of the zone still plays the source of the zone
+        self.assertEqual(self.zone.media_title, "So What")
+        self.assertEqual(self.zone.state, "idle")
+
+        event("client_playback_changed", client_id="tv", playback_id="play-1")
+        self.assertEqual(self.zone.media_title, "Blue in Green")
+        self.assertEqual(self.zone.state, "playing")
+        self.assertEqual(self.zone.source, "Music Assistant")
+        self.assertEqual(self.zone.source_list, ["radio"])
+
+        event("client_playback_changed", client_id="pi", playback_id=None)
+        event("client_playback_changed", client_id="tv", playback_id=None)
+        event("stream_removed", stream_id="play-1")
+        self.assertEqual(self.zone.media_title, "So What")
+        self.assertEqual(self.speaker.state, "idle")
+        self.assertEqual(data.playback_streams, {})
+
 
 if __name__ == "__main__":
     unittest.main()

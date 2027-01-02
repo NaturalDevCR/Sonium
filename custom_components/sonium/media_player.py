@@ -140,7 +140,7 @@ class _SoniumPlayer(SoniumEntity, MediaPlayerEntity):
 
     @property
     def _stream_id(self) -> str | None:
-        """The stream of the zone this player belongs to."""
+        """The stream this player plays, apart from announcements."""
         raise NotImplementedError
 
     @property
@@ -148,7 +148,7 @@ class _SoniumPlayer(SoniumEntity, MediaPlayerEntity):
         """What the stream plays; unknown while an announcement plays here."""
         if self._media_ids():
             return None
-        stream = self.coordinator.data.streams.get(self._stream_id)
+        stream = self.coordinator.data.stream(self._stream_id)
         return stream.metadata if stream else None
 
     @property
@@ -294,7 +294,7 @@ class SoniumGroupMediaPlayer(_SoniumPlayer):
     @property
     def _stream_id(self) -> str | None:
         g = self._group
-        return g.stream_id if g else None
+        return self.coordinator.data.group_stream_id(g) if g else None
 
     @property
     def name(self) -> str | None:
@@ -308,7 +308,7 @@ class SoniumGroupMediaPlayer(_SoniumPlayer):
             return None
         if self._media_ids():
             return MediaPlayerState.PLAYING
-        stream = self.coordinator.data.streams.get(g.stream_id)
+        stream = self.coordinator.data.stream(self._stream_id)
         if stream and stream.status == "playing":
             return MediaPlayerState.PLAYING
         return MediaPlayerState.IDLE
@@ -331,7 +331,7 @@ class SoniumGroupMediaPlayer(_SoniumPlayer):
         g = self._group
         if g is None:
             return None
-        stream = self.coordinator.data.streams.get(g.stream_id)
+        stream = self.coordinator.data.stream(self._stream_id)
         return stream.name if stream else g.stream_id
 
     @property
@@ -460,8 +460,7 @@ class SoniumClientMediaPlayer(_SoniumPlayer):
     @property
     def _stream_id(self) -> str | None:
         client = self._client
-        group = self.coordinator.data.groups.get(client.group_id) if client else None
-        return group.stream_id if group else None
+        return self.coordinator.data.client_stream_id(client) if client else None
 
     @property
     def state(self) -> MediaPlayerState | None:
@@ -472,10 +471,7 @@ class SoniumClientMediaPlayer(_SoniumPlayer):
             return MediaPlayerState.OFF
         if client.media_id:
             return MediaPlayerState.PLAYING
-        group = self.coordinator.data.groups.get(client.group_id)
-        if group is None:
-            return MediaPlayerState.IDLE
-        stream = self.coordinator.data.streams.get(group.stream_id)
+        stream = self.coordinator.data.stream(self._stream_id)
         if stream and stream.status == "playing":
             return MediaPlayerState.PLAYING
         return MediaPlayerState.IDLE

@@ -63,6 +63,8 @@ Offset  Bytes  Type    Field
 | 8 | `Error` | S→C | code (u32) + message (len-prefixed string) + detail (len-prefixed string) |
 | 9 | `HealthReport` | C→S | fixed little-endian telemetry payload |
 | 10 | `GroupSync` | S→C | server/group timing target |
+| 12 | `DspReport` | C→S | JSON: state and latency of the speaker processing |
+| 13 | `DspMeters` | C→S | Levels and spectra of the speaker processing |
 
 > Type 6 is not used. Type 0 is the internal base discriminant and is not a
 > valid application message.
@@ -201,6 +203,37 @@ f32  source_quality     0.0-1.0 confidence in the sync source
 
 For compatibility, a 20-byte payload without `source_quality` is accepted and
 decodes with `source_quality = 0.0`.
+
+### `DspReport` (type 12)
+
+Length-prefixed JSON. A client announces `DspVersion: 1` in its `Hello`; the
+server then adds `dsp` to `ServerSettings`, and only then may the client send
+this message, whenever one of the values changes.
+
+```json
+{ "revision": 3, "active": true, "latency_us": 5146, "sample_rate": 48000 }
+```
+
+`revision` repeats the one of `ServerSettings.dsp`; reports about older
+settings are ignored. `error` says why an enabled configuration is not active.
+`ServerSettings.dsp_reserve_ms` is the part of `buffer_ms` the server added for
+it. See [Speaker Processing](../architecture/dsp.md).
+
+### `DspMeters` (type 13)
+
+Levels of the processing, about twelve times a second, but only while
+`ServerSettings.dsp_meters` is set. They share the connection with the audio, so
+the spectra take one byte per point.
+
+```text
+i64   playout_us   server time at which the audio is heard
+str   JSON         { "meters": { … }, "correlation": 0.9 }
+u16   points       per spectrum, 0 without spectra
+u8[]  8 × points   agc_input, input, eq_output, multiband_output, limiter_input,
+                   mid, side, output; level = -100 dB + value / 2
+```
+
+---
 
 ## Media transport modes
 

@@ -15,15 +15,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sonium_common::config::{ClientConfig, MAX_CLIENT_ID_LEN};
 use sonium_protocol::{
     header::{validate_payload_size, HEADER_SIZE},
-    messages::{EqBand, HealthReport, Hello, Message, TimeMsg},
+    messages::{HealthReport, Hello, Message, TimeMsg, DSP_VERSION},
     MessageHeader, MessageType,
 };
 use sonium_sync::time_provider::now_us;
 use sonium_sync::{PcmChunk, SyncBuffer, TimeProvider};
 
+use crate::audio_path::{AudioPath, Scheduled};
 use crate::decoder::ActiveDecoder;
 use crate::ducking::{DuckEnvelope, DuckGain};
-use crate::eq::SmoothedEqProcessor;
 use crate::player::Player;
 
 use tokio::sync::mpsc;
@@ -217,6 +217,7 @@ async fn connect_and_run(
     let mut hello_msg = Hello::new(display_name, &client_id);
     hello_msg.hostname = display_name.to_owned();
     hello_msg.udp_port = udp_port;
+    hello_msg.dsp_version = DSP_VERSION;
     let hello = Message::Hello(hello_msg);
     write_all_with_timeout(&mut writer, &hello.encode()).await?;
     info!(udp_port, "Hello sent");
@@ -235,13 +236,10 @@ async fn connect_and_run(
     let mut playback_offset: Option<std::sync::Arc<std::sync::atomic::AtomicI64>> = None;
     let duck_gain = DuckGain::default();
     let mut duck_envelope = DuckEnvelope::new(duck_gain.clone());
-    let mut volume: u8 = 100;
-    let mut muted = false;
-    let mut soft_volume = SoftVolume::default();
-    let mut eq_bands: Vec<EqBand> = vec![];
-    let mut eq_enabled = false;
-    let mut eq_processor: Option<SmoothedEqProcessor> = None;
+    let mut audio_path = AudioPath::new();
     let mut server_buffer_ms: i32 = 500; // Default buffer depth until ServerSettings arrives
+                                         // Part of the buffer that is meant for speaker processing and not for the network.
+    let mut dsp_reserve_ms: i32 = 0;
     let mut server_latency_ms: i32 = 0;
     // Last group target broadcast by the server, used to compute sync_error_to_group_us.
     let mut last_group_target_us: Option<i64> = None;
@@ -466,12 +464,13 @@ async fn connect_and_run(
                         let p   = Player::new(fmt, cfg.device.as_deref(), playback.clone(), duck_gain.clone())?;
                         let mut buf = SyncBuffer::new(fmt);
                         let target_buffer_ms =
-                            playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) as i32;
+                            playout_delay_ms(server_buffer_ms - dsp_reserve_ms, cfg.latency_ms, server_latency_ms) as i32;
                         buf.set_target_buffer_ms(target_buffer_ms);
                         if let Some(playback) = playback.as_ref() {
                             playback.set_target_buffer_ms(target_buffer_ms);
                         }
-                        eq_processor = Some(SmoothedEqProcessor::new(eq_enabled, &eq_bands, fmt.rate, fmt.channels as usize));
+                        audio_path.set_format(fmt);
+                        send_dsp_report(&mut audio_path, &ctrl_tx);
                         decoder  = Some(dec);
                         player   = Some(p);
                         sync_buf = Some(buf);
@@ -484,15 +483,15 @@ async fn connect_and_run(
 
                     MessageType::ServerSettings => {
                         let ss = sonium_protocol::messages::ServerSettings::decode(&payload)?;
-                        volume   = ss.volume.min(100);
-                        muted    = ss.muted;
-                        eq_bands = ss.eq_bands;
-                        eq_enabled = ss.eq_enabled;
+                        audio_path.configure(&ss);
+                        send_dsp_report(&mut audio_path, &ctrl_tx);
                         // Clamp network-provided values before doing arithmetic on them.
                         server_buffer_ms = ss.buffer_ms.clamp(0, MAX_BUFFER_MS);
+                        dsp_reserve_ms = ss.dsp_reserve_ms.min(server_buffer_ms as u32) as i32;
                         server_latency_ms = ss.latency.clamp(-MAX_LATENCY_MS, MAX_LATENCY_MS);
+                        // Without the reserve: it must not turn off the low-latency mode.
                         let target_buffer_ms =
-                            playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) as i32;
+                            playout_delay_ms(server_buffer_ms - dsp_reserve_ms, cfg.latency_ms, server_latency_ms) as i32;
                         info!(server_buffer_ms, client_latency_ms = cfg.latency_ms, server_latency_ms, target_buffer_ms, "ServerSettings applied — buffer target");
                         if let Some(buf) = sync_buf.as_mut() {
                             buf.set_target_buffer_ms(target_buffer_ms);
@@ -500,26 +499,13 @@ async fn connect_and_run(
                         if let Some(playback) = playback_handle.as_ref() {
                             playback.set_target_buffer_ms(target_buffer_ms);
                         }
-                        if server_buffer_ms <= 50 {
+                        if server_buffer_ms - dsp_reserve_ms <= 50 {
                             time_provider.set_window_size(50);
                         } else {
                             time_provider.set_window_size(200);
                         }
                         if let Some(pl) = player.as_mut() {
-                            pl.set_buffer_limit_ms(target_buffer_ms.max(80));
-                        }
-                        if let Some(dec) = decoder.as_ref() {
-                            let fmt = dec.sample_format();
-                            if let Some(eq) = eq_processor.as_mut() {
-                                eq.set_config(eq_enabled, &eq_bands);
-                            } else {
-                                eq_processor = Some(SmoothedEqProcessor::new(
-                                    eq_enabled,
-                                    &eq_bands,
-                                    fmt.rate,
-                                    fmt.channels as usize,
-                                ));
-                            }
+                            pl.set_buffer_limit_ms((target_buffer_ms + dsp_reserve_ms).max(80));
                         }
                         debug!(volume = ss.volume, muted = ss.muted, buffer_ms = ss.buffer_ms, latency_ms = ss.latency, "ServerSettings applied");
 
@@ -643,25 +629,11 @@ async fn connect_and_run(
                                 warn!("Dropping undecodable audio chunk: {e}");
                                 samples.clear();
                             }
-                            let channels = dec.sample_format().channels as usize;
-                            soft_volume.apply(&mut samples, channels, volume, muted);
-                            if let Some(ref mut eq) = eq_processor {
-                                eq.apply(&mut samples);
-                            }
-
-                            // Calculate absolute playout time in server clock
-                            let playout_us = chunk.timestamp.to_micros()
-                                + playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
-
                             let now_server = time_provider.to_server_time(now_us());
-                            if !samples.is_empty() {
-                                let pcm_chunk = PcmChunk::new(playout_us, samples, dec.sample_format());
-                                if let Some(playback) = playback_handle.as_ref() {
-                                    playback.push(pcm_chunk, now_server);
-                                } else if let Some(buf) = sync_buf.as_mut() {
-                                    buf.push(pcm_chunk, now_server);
-                                }
-                            }
+                            let delay_us = playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
+                            let ready = audio_path.process(&samples, chunk.timestamp.to_micros(), delay_us, now_server);
+                            queue_audio(ready, dec.sample_format(), playback_handle.as_ref(), sync_buf.as_mut(), now_server);
+                            send_dsp_meters(&mut audio_path, &ctrl_tx);
                         }
                     }
 
@@ -786,44 +758,31 @@ async fn connect_and_run(
                                         }
                                     })
                                     .unwrap_or(20_000);
-                                let current_playout_us = chunk.timestamp.to_micros()
-                                    + playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
+                                let delay_us =
+                                    playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
+                                let current_ts_us = chunk.timestamp.to_micros();
                                 let first_missing_back = i64::from(conceal_count);
                                 // Snapshot server time once for the whole concealment burst;
                                 // also used as the arrival timestamp in SyncBuffer::push.
                                 let now_server = time_provider.to_server_time(now_us());
                                 // Mirror the stale-drop threshold from SyncBuffer::pop_ready so
                                 // we never insert a frame that would be discarded immediately.
-                                let target_buffer_us =
-                                    playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
                                 let stale_threshold_us =
-                                    (target_buffer_us / 2).clamp(100_000, 2_000_000);
+                                    (delay_us / 2).clamp(100_000, 2_000_000);
                                 for i in 0..conceal_count {
-                                    let playout_us = current_playout_us
+                                    let ts_us = current_ts_us
                                         - (first_missing_back - i64::from(i)) * interval_us;
                                     // Always call decode_missing to advance the Opus decoder's
                                     // internal PLC state, even when we will not queue the frame.
                                     let mut samples = Vec::new();
                                     dec.decode_missing((interval_us / 1000) as u32, &mut samples)?;
                                     // Drop frames whose playout window has already passed.
-                                    if playout_us + interval_us < now_server - stale_threshold_us {
+                                    if ts_us + delay_us + interval_us < now_server - stale_threshold_us {
                                         continue;
                                     }
-                                    soft_volume.apply(
-                                        &mut samples,
-                                        dec.sample_format().channels as usize,
-                                        volume,
-                                        muted,
-                                    );
-                                    if let Some(ref mut eq) = eq_processor {
-                                        eq.apply(&mut samples);
-                                    }
-                                    let pcm_chunk = PcmChunk::new(playout_us, samples, dec.sample_format());
-                                    if let Some(playback) = playback_handle.as_ref() {
-                                        playback.push(pcm_chunk, now_server);
-                                    } else {
-                                        buf.push(pcm_chunk, now_server);
-                                    }
+                                    let ready = audio_path.process(&samples, ts_us, delay_us, now_server);
+                                    queue_audio(ready, dec.sample_format(), playback_handle.as_ref(), Some(&mut *buf), now_server);
+                                    send_dsp_meters(&mut audio_path, &ctrl_tx);
                                     rtp_concealed_packets =
                                         rtp_concealed_packets.saturating_add(1);
                                 }
@@ -835,22 +794,11 @@ async fn connect_and_run(
                                 rtp_decode_error_count = rtp_decode_error_count.saturating_add(1);
                                 samples.clear();
                             }
-                            let channels = dec.sample_format().channels as usize;
-                            soft_volume.apply(&mut samples, channels, volume, muted);
-                            if let Some(ref mut eq) = eq_processor {
-                                eq.apply(&mut samples);
-                            }
-                            let playout_us = chunk.timestamp.to_micros()
-                                + playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
                             let now_server = time_provider.to_server_time(now_us());
-                            if !samples.is_empty() {
-                                let pcm_chunk = PcmChunk::new(playout_us, samples, dec.sample_format());
-                                if let Some(playback) = playback_handle.as_ref() {
-                                    playback.push(pcm_chunk, now_server);
-                                } else if let Some(buf) = sync_buf.as_mut() {
-                                    buf.push(pcm_chunk, now_server);
-                                }
-                            }
+                            let delay_us = playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
+                            let ready = audio_path.process(&samples, chunk.timestamp.to_micros(), delay_us, now_server);
+                            queue_audio(ready, dec.sample_format(), playback_handle.as_ref(), sync_buf.as_mut(), now_server);
+                            send_dsp_meters(&mut audio_path, &ctrl_tx);
                         }
                         last_rtp_sequence = Some(sequence);
                         last_rtp_timestamp = Some(timestamp);
@@ -873,6 +821,55 @@ async fn connect_and_run(
         task.abort();
     }
     result
+}
+
+/// Tell the server about a change of the speaker processing. It is not repeated, but it is the
+/// answer to a message of the server, so the queue has room unless the connection is stuck.
+fn send_dsp_report(audio_path: &mut AudioPath, ctrl_tx: &mpsc::Sender<Vec<u8>>) {
+    let Some(report) = audio_path.take_report() else {
+        return;
+    };
+    match &report.error {
+        Some(error) => warn!(%error, "Speaker processing is not active"),
+        None => info!(
+            active = report.active,
+            latency_us = report.latency_us,
+            "Speaker processing"
+        ),
+    }
+    if ctrl_tx
+        .try_send(Message::DspReport(report).encode())
+        .is_err()
+    {
+        warn!("Control queue saturated — speaker processing not reported");
+    }
+}
+
+/// Measurements may get lost; the next ones follow soon.
+fn send_dsp_meters(audio_path: &mut AudioPath, ctrl_tx: &mpsc::Sender<Vec<u8>>) {
+    if let Some(meters) = audio_path.take_meters() {
+        // Leave room for the messages that matter.
+        if ctrl_tx.capacity() > ctrl_tx.max_capacity() / 2 {
+            let _ = ctrl_tx.try_send(Message::DspMeters(Box::new(meters)).encode());
+        }
+    }
+}
+
+fn queue_audio(
+    ready: Vec<Scheduled>,
+    format: sonium_common::SampleFormat,
+    playback: Option<&crate::player::PlaybackHandle>,
+    mut sync_buf: Option<&mut SyncBuffer>,
+    now_server_us: i64,
+) {
+    for (playout_us, samples) in ready {
+        let chunk = PcmChunk::new(playout_us, samples, format);
+        if let Some(playback) = playback {
+            playback.push(chunk, now_server_us);
+        } else if let Some(buf) = sync_buf.as_deref_mut() {
+            buf.push(chunk, now_server_us);
+        }
+    }
 }
 
 struct AnnouncementAckQueue {
@@ -1094,62 +1091,6 @@ async fn udp_time_probe_loop(
     }
 }
 
-/// Client-side software volume.
-///
-/// Uses the same exponential curve as Snapcast's software mixer so that the
-/// 0-100 slider (and Home Assistant's `volume_level`) feels perceptually even,
-/// and ramps gain changes across a chunk so volume/mute changes never click.
-#[derive(Default)]
-struct SoftVolume {
-    gain: Option<f32>,
-}
-
-impl SoftVolume {
-    fn target_gain(volume: u8, muted: bool) -> f32 {
-        if muted {
-            return 0.0;
-        }
-        let v = f32::from(volume.min(100)) / 100.0;
-        // (10^v - 1) / 9: 0 -> 0, 0.5 -> ~0.24 (-12 dB), 1 -> 1.
-        (10f32.powf(v) - 1.0) / 9.0
-    }
-
-    fn apply(&mut self, samples: &mut [i16], channels: usize, volume: u8, muted: bool) {
-        let target = Self::target_gain(volume, muted);
-        let start = self.gain.unwrap_or(target);
-        self.gain = Some(target);
-
-        let channels = channels.max(1);
-        let frames = samples.len() / channels;
-        if frames == 0 {
-            return;
-        }
-
-        if (start - target).abs() < 1e-6 {
-            if target >= 1.0 {
-                return;
-            }
-            if target <= 0.0 {
-                samples.fill(0);
-                return;
-            }
-            for sample in samples.iter_mut() {
-                *sample = (f32::from(*sample) * target) as i16;
-            }
-            return;
-        }
-
-        // Linear gain ramp over the chunk (10-60 ms) — inaudible, click-free.
-        let step = (target - start) / frames as f32;
-        for (i, frame) in samples.chunks_mut(channels).enumerate() {
-            let gain = start + step * (i + 1) as f32;
-            for sample in frame {
-                *sample = (f32::from(*sample) * gain) as i16;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod sync_volume_tests {
     use super::*;
@@ -1169,41 +1110,6 @@ mod sync_volume_tests {
             playout_delay_ms(i32::MAX, i32::MIN, 0),
             i64::from(i32::MAX) * 2 + 1
         );
-    }
-
-    #[test]
-    fn soft_volume_curve_endpoints() {
-        assert_eq!(SoftVolume::target_gain(100, false), 1.0);
-        assert_eq!(SoftVolume::target_gain(0, false), 0.0);
-        assert_eq!(SoftVolume::target_gain(80, true), 0.0);
-        let half = SoftVolume::target_gain(50, false);
-        assert!(
-            (0.2..0.3).contains(&half),
-            "50% should be about -12 dB, got {half}"
-        );
-    }
-
-    #[test]
-    fn soft_volume_ramps_instead_of_jumping() {
-        let mut vol = SoftVolume::default();
-        let mut first = vec![10_000i16; 8];
-        vol.apply(&mut first, 2, 100, false);
-        assert!(first.iter().all(|s| *s == 10_000));
-
-        // Mute: gain ramps down across the chunk and ends at silence.
-        let mut chunk = vec![10_000i16; 8];
-        vol.apply(&mut chunk, 2, 100, true);
-        assert!(chunk[0] > 0 && chunk[0] < 10_000);
-        assert_eq!(chunk[6], 0);
-        assert_eq!(chunk[7], 0);
-        for pair in chunk.chunks(2).collect::<Vec<_>>().windows(2) {
-            assert!(pair[1][0] <= pair[0][0]);
-        }
-
-        // Stays muted afterwards.
-        let mut next = vec![10_000i16; 8];
-        vol.apply(&mut next, 2, 100, true);
-        assert!(next.iter().all(|s| *s == 0));
     }
 }
 

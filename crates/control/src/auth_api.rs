@@ -78,6 +78,29 @@ async fn require_auth(State(store): State<AuthState>, mut req: Request, next: Ne
     }
 }
 
+/// Guard of the routers that are for administrators only.
+pub(crate) async fn require_admin_auth(
+    State(store): State<Arc<UserStore>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+
+    let claims: Option<Claims> = token.and_then(|t| store.verify_token(t));
+    match claims {
+        Some(c) if c.role == "admin" => {
+            req.extensions_mut().insert(AuthUser(c));
+            next.run(req).await
+        }
+        Some(_) => (StatusCode::FORBIDDEN, "admin role required").into_response(),
+        None => (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response(),
+    }
+}
+
 #[allow(clippy::result_large_err)]
 fn require_admin(user: &AuthUser) -> Result<(), Response> {
     if user.0.role == "admin" {

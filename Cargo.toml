@@ -7,6 +7,7 @@ members = [
     "crates/common",
     "crates/transport",
     "crates/control",
+    "crates/dsp",
     "server",
     "client",
     "client-gui/src-tauri",
@@ -49,3 +50,7 @@ jsonwebtoken = "9"
 lewton       = "0.10"
 symphonia-core      = { version = "0.5", default-features = false }
 symphonia-codec-aac = { version = "0.5", default-features = false }
+
+# The tests of the audio processing run seconds of audio through long filter chains.
+[profile.dev.package.sonium-dsp]
+opt-level = 2

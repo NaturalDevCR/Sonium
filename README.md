@@ -12,7 +12,7 @@ receives audio and a lightweight client on every playback device.
 
 [![CI](https://github.com/NaturalDevCR/Sonium/actions/workflows/ci.yml/badge.svg)](https://github.com/NaturalDevCR/Sonium/actions/workflows/ci.yml)
 [![Docs](https://github.com/NaturalDevCR/Sonium/actions/workflows/docs.yml/badge.svg)](https://naturaldevcr.github.io/Sonium/)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0.html)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
 ## How It Works
 
@@ -33,9 +33,13 @@ music source -> sonium-server -> LAN -> sonium-client -> speaker
   Assistant `tts.speak` / `play_media` with `announce`): plays once on the
   target speakers or zones in sync, either ducking the music underneath
   (default) or replacing it, then resumes the previous source.
-- **Built-in web UI** with control view, admin dashboard, and **real-time sync
-  monitor**, refreshed responsive styling, and role-aware routes.
+- **Built-in web UI** in English and Spanish, for desktop and phone: zones,
+  routing matrix, speaker sound with **live spectra**, sources and a **real-time
+  sync monitor**.
 - **Users, roles, JWT auth**, first-run/admin setup, and role-aware UI.
+- **Speaker processing per client**: parametric and dynamic EQ, compressor,
+  crossovers, channel routing and a limiter, with its latency compensated.
+  Presets, and import from Room EQ Wizard and Equalizer APO.
 - **Groups, per-client volume/mute/latency, group mute, EQ**, and live stream
   switching.
 - **Multiple configured streams**, including FIFO/files, TCP, `pipe://` external
@@ -45,6 +49,11 @@ music source -> sonium-server -> LAN -> sonium-client -> speaker
   stdout closes; `tcp://` sources reconnect; file and FIFO inputs reopen after
   producer disconnects or replacement; ffmpeg stderr is captured for
   diagnostics.
+- **Diagnostics**: what is wrong, the likely cause with its measurements, and what
+  to do about it; a one-minute check of a zone, clicks to compare speakers by
+  ear, and a support report without secrets.
+- **Backups**, daily and before changes, with a preview, a choice of what to
+  restore, and an automatic return if the server does not start with them.
 - **System/admin tooling**: dependency checks, raw TOML editing, log viewer with
   time filters, and restart requests when systemd permissions are installed.
 - **Multi-room sync foundation**: GroupSync, server-computed group offsets,
@@ -61,6 +70,9 @@ music source -> sonium-server -> LAN -> sonium-client -> speaker
 - **Observability** through HealthReport sync metrics, Prometheus `/metrics`,
   Sync Monitor UI, and Home Assistant entities for groups, clients, streams, and
   client health.
+- **Music Assistant provider** ([`providers/sonium`](providers/sonium/README.md)):
+  every speaker is a Music Assistant player, with in-sync groups, announcements
+  over the music and song information.
 - **Announcement control plane and ducking** — authenticated, idempotent
   intents (priority `music < chime < announcement < emergency`) with bounded
   per-group queues and synchronized client-side duck envelopes. Direct URI
@@ -283,8 +295,7 @@ changes between releases.
 **Next focus:**
 - Validate `rtp_udp` and `rist` on real LAN/Wi-Fi hardware, then document safe
   profiles for default, low-latency, and recovery-heavy deployments.
-- Build operator-facing source diagnostics around ffmpeg stderr, stream state,
-  restart history, and likely next actions.
+- Tune the built-in diagnostics with real devices and networks.
 - Turn health telemetry into automatic buffer recommendations and safer
   auto-buffer behavior.
 - Harden config reload/restart flows and upgrade checks.
@@ -303,4 +314,4 @@ changes between releases.
 
 ## License
 
-GNU General Public License v3.0.
+[GNU General Public License v3.0](LICENSE).

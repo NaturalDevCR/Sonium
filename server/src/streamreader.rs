@@ -21,7 +21,7 @@ use sonium_control::{state::StreamStatus, ws::Event, ServerState};
 use tracing::instrument;
 
 /// Compute RMS level in dBFS for a block of i16 PCM samples.
-fn rms_dbfs(pcm: &[i16]) -> f32 {
+pub(crate) fn rms_dbfs(pcm: &[i16]) -> f32 {
     if pcm.is_empty() {
         return -90.0;
     }
@@ -506,9 +506,11 @@ async fn run_tcp(
                         anyhow::bail!("[{stream_id}] connect {}: {error}", tcp.addr);
                     }
                     Ok(Err(error)) => {
+                        state.note_source_error(stream_id, format!("{}: {error}", tcp.addr));
                         warn!(stream = stream_id, addr = %tcp.addr, "Cannot connect to TCP source: {error}")
                     }
                     Err(_) => {
+                        state.note_source_error(stream_id, format!("{}: no answer", tcp.addr));
                         warn!(stream = stream_id, addr = %tcp.addr, "TCP source connection timed out")
                     }
                 }
@@ -679,6 +681,14 @@ async fn run_pipe(
             Ok(Ok(status)) if !status.success() => {
                 let stderr = stderr.ok().and_then(Result::ok).unwrap_or_default();
                 let stderr = String::from_utf8_lossy(&stderr);
+                // The reason is usually at the end.
+                let reason = stderr
+                    .trim()
+                    .lines()
+                    .last()
+                    .map(|line| line.chars().take(300).collect());
+                let reason: String = reason.unwrap_or_else(|| status.to_string());
+                state.note_source_error(stream_id, format!("{cmd}: {reason}"));
                 warn!(stream = stream_id, %status, stderr = %stderr.trim(), "External audio source exited");
             }
             Ok(Err(e)) => warn!(
@@ -718,6 +728,17 @@ async fn run_pipe(
     }
 }
 
+/// `%26` stands for an `&` inside of an argument, and `%25` for the percent sign of a literal
+/// `%26`. Everything else stays as it is, because arguments are often addresses themselves.
+fn decode_pipe_arg(arg: &str) -> String {
+    let mut parts = arg.split("%25");
+    let first = parts.next().unwrap_or_default().replace("%26", "&");
+    parts.fold(first, |text, part| {
+        let literal = part.starts_with("25") || part.starts_with("26");
+        text + if literal { "%" } else { "%25" } + &part.replace("%26", "&")
+    })
+}
+
 /// How long a child process gets to exit, and its output to close, on its own.
 const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
 
@@ -740,7 +761,7 @@ fn parse_pipe_uri(uri: &str) -> anyhow::Result<(String, Vec<String>)> {
     }
 
     let args: Vec<String> = query
-        .map(|q| q.split('&').map(String::from).collect())
+        .map(|q| q.split('&').map(decode_pipe_arg).collect())
         .unwrap_or_default();
 
     Ok((path.to_owned(), args))
@@ -1291,6 +1312,14 @@ mod tests {
     use tokio::sync::broadcast;
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn an_argument_of_a_pipe_can_contain_the_separator() {
+        let (command, args) =
+            parse_pipe_uri("pipe:///usr/bin/ffmpeg?-i&http://r/?a=1%26b=2&x%2526y%20z&-").unwrap();
+        assert_eq!(command, "/usr/bin/ffmpeg");
+        assert_eq!(args, ["-i", "http://r/?a=1&b=2", "x%26y%20z", "-"]);
+    }
 
     #[test]
     fn pcm_frame_allocation_rejects_overflow_and_protocol_oversize() {
@@ -2329,5 +2358,50 @@ mod tests {
         })
         .await;
         assert_eq!(accepted, "client");
+    }
+
+    /// The output of a program closes a moment before the program counts as
+    /// finished. The reason of its death must not get lost in between.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_that_dies_leaves_its_reason() {
+        for delay in ["0", "0.1"] {
+            let state = Arc::new(ServerState::new(
+                Arc::new(sonium_control::EventBus::new()),
+                None,
+                vec![],
+                vec![],
+            ));
+            let stream = StreamSource {
+                id: "radio".into(),
+                source: format!(
+                    "pipe:///bin/sh?-c&exec >%26-; sleep {delay}; echo no such station >%262; exit 3"
+                ),
+                codec: "pcm".into(),
+                ..Default::default()
+            };
+            let reader = run(
+                Arc::new(Broadcaster::new("radio", 1000)),
+                stream,
+                state.clone(),
+                crate::broadcaster::new_registry(),
+                CancellationToken::new(),
+            );
+            let noted = async {
+                while state.source_errors("radio", None).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                _ = reader => panic!("the source gave up"),
+                result = timeout(Duration::from_millis(1500), noted) => {
+                    assert!(result.is_ok(), "no reason after {delay} s");
+                }
+            }
+            assert_eq!(
+                state.source_errors("radio", None),
+                ["/bin/sh: no such station"]
+            );
+        }
     }
 }

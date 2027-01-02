@@ -1,0 +1,13 @@
+{
+  "type": "player",
+  "domain": "sonium",
+  "stage": "beta",
+  "name": "Sonium",
+  "description": "Play in sync on the speakers of a Sonium multiroom server.",
+  "codeowners": ["@NaturalDevCR"],
+  "credits": [],
+  "requirements": [],
+  "documentation": "https://github.com/NaturalDevCR/Sonium/tree/main/providers/sonium#readme",
+  "mdns_discovery": ["_sonium-http._tcp.local."],
+  "multi_instance": true
+}

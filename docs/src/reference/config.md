@@ -97,6 +97,7 @@ display_name = "Main room"
 #   "-"              — stdin (raw PCM)
 #   "/path/to/fifo"  — named FIFO or file (raw PCM)
 #   "pipe:///usr/bin/ffmpeg?-i&song.mp3&-f&s16le&-"  — external process
+#                      (arguments are separated by "&"; write "%26" for one inside of an argument)
 #   "tcp://127.0.0.1:4953"                           — connect to TCP PCM source, with retries
 #   "tcp-listen://0.0.0.0:4953"                      — listen for TCP PCM senders
 #   "tcp://0.0.0.0:4953?mode=server"                 — Snapcast-style listener

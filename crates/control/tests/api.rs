@@ -858,6 +858,303 @@ async fn viewers_cannot_publish_metadata() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
+// ── Playbacks ─────────────────────────────────────────────────────────────
+
+fn connect(state: &ServerState, id: &str) {
+    let addr: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+    state.client_connected(id, "pi", "Sonium", "linux", "aarch64", addr, 2);
+}
+
+/// An audio server that has audio for everything right away.
+fn playback_backend(state: &Arc<ServerState>) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    state.set_playback_backend(tx);
+    let state = state.clone();
+    tokio::spawn(async move {
+        while let Some(req) = rx.recv().await {
+            let req: sonium_control::playback::PlaybackRequest = req;
+            let playback = state.prepare_playback(sonium_control::playback::NewPlayback {
+                id: "play-1".into(),
+                name: req.name,
+                url: req.url,
+                client_ids: req.client_ids,
+                codec: "opus".into(),
+                format: "48000:16:2".into(),
+                buffer_ms: 1000,
+                chunk_ms: 20,
+            });
+            state.start_playback("play-1", std::time::Duration::ZERO);
+            let _ = req.respond_to.send(Ok(playback));
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_playback_is_started_regrouped_described_and_stopped() {
+    let (app, state, token) = make_app_with_state();
+    connect(&state, "kitchen");
+    connect(&state, "office");
+    playback_backend(&state);
+
+    let body = json!({
+        "url": "http://ma.local:8097/flow.flac", "name": "Music Assistant",
+        "client_ids": ["kitchen", "kitchen"],
+    });
+    let resp = app
+        .clone()
+        .oneshot(post_json("/playbacks", body, &token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(json_body(resp.into_body()).await["id"], "play-1");
+
+    let change = json!({"add": ["office"], "remove": ["kitchen"]});
+    let uri = "/playbacks/play-1/clients";
+    let resp = app.clone().oneshot(patch_json(uri, change, &token));
+    assert_eq!(resp.await.unwrap().status(), StatusCode::NO_CONTENT);
+    let resp = app.clone().oneshot(get("/playbacks", &token)).await;
+    let playbacks = json_body(resp.unwrap().into_body()).await;
+    assert_eq!(playbacks[0]["client_ids"], json!(["office"]));
+    assert_eq!(playbacks[0]["status"], "playing");
+    assert_eq!(playbacks[0]["name"], "Music Assistant");
+
+    let song = json!({"title": "So What"});
+    let uri = "/streams/play-1/metadata";
+    let resp = app.clone().oneshot(put_json(uri, song, &token));
+    assert_eq!(resp.await.unwrap().status(), StatusCode::NO_CONTENT);
+    let resp = app.clone().oneshot(get("/clients", &token)).await;
+    let clients = json_body(resp.unwrap().into_body()).await;
+    let playback_of = |id: &str| {
+        let clients = clients.as_array().unwrap();
+        clients.iter().find(|c| c["id"] == id).unwrap()["playback_id"].clone()
+    };
+    assert_eq!(playback_of("office"), "play-1");
+    assert_eq!(playback_of("kitchen"), Value::Null);
+
+    for expected in [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND] {
+        let resp = app.clone().oneshot(delete("/playbacks/play-1", &token));
+        assert_eq!(resp.await.unwrap().status(), expected);
+    }
+    assert_eq!(state.client_stream_id("office").as_deref(), Some("default"));
+}
+
+#[tokio::test]
+async fn playbacks_reject_unusable_requests() {
+    let (app, state, token) = make_app_with_state();
+    connect(&state, "kitchen");
+    let url = "http://ma.local/a.flac";
+    for (body, expected) in [
+        (
+            json!({"url": "file:///etc/passwd", "client_ids": ["kitchen"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"url": url, "client_ids": []}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"url": url, "client_ids": ["kitchen"], "name": "x".repeat(65)}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"url": url, "client_ids": ["ghost"]}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"url": url, "client_ids": ["kitchen"]}),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(post_json("/playbacks", body.clone(), &token));
+        assert_eq!(resp.await.unwrap().status(), expected, "{body}");
+    }
+    playback_backend(&state);
+    let body = json!({"url": url, "client_ids": ["kitchen"]});
+    app.clone()
+        .oneshot(post_json("/playbacks", body, &token))
+        .await
+        .unwrap();
+    for (id, add) in [("nope", "kitchen"), ("play-1", "ghost")] {
+        let uri = format!("/playbacks/{id}/clients");
+        let resp = app
+            .clone()
+            .oneshot(patch_json(&uri, json!({"add": [add]}), &token));
+        assert_eq!(resp.await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn client_dsp_is_read_changed_and_validated() {
+    let (app, state, token) = make_app_with_state();
+    connect(&state, "kitchen");
+    state.set_client_dsp_version("kitchen", 1);
+    let uri = "/clients/kitchen/dsp";
+    let send = |request| app.clone().oneshot(request);
+
+    let resp = send(get(uri, &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dsp = json_body(resp.into_body()).await;
+    assert_eq!(dsp["supported"], true);
+    assert_eq!(dsp["enabled"], false);
+    assert_eq!(dsp["settings"]["eq"]["bands"].as_array().unwrap().len(), 10);
+
+    let mut events = state.events().subscribe();
+    let body = json!({"enabled": true, "settings": {
+        "eq": {"bands": [{"enabled": true, "kind": "bell", "freq": 80, "gain_db": -6, "q": 4}]},
+        "speaker": {"channel_mode": "mono"},
+    }});
+    let resp = send(put_json(uri, body, &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dsp = json_body(resp.into_body()).await;
+    assert_eq!(dsp["settings"]["eq"]["bands"][0]["gain_db"], -6.0);
+    assert_eq!(dsp["settings"]["speaker"]["channel_mode"], "mono");
+    assert_eq!(dsp["settings"]["limiter"]["enabled"], true, "default");
+    let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    assert_eq!(event["type"], "client_dsp_changed");
+    assert_eq!(event["dsp"]["enabled"], true);
+
+    // The list only says what every view needs.
+    let resp = send(get("/clients", &token)).await.unwrap();
+    let clients = json_body(resp.into_body()).await;
+    assert_eq!(clients[0]["dsp"]["enabled"], true);
+    assert!(clients[0]["dsp"].get("settings").is_none());
+
+    let wrong = json!({"enabled": true, "settings": {"limiter": {"drive_db": 99}}});
+    let resp = send(put_json(uri, wrong, &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let ghost = put_json("/clients/ghost/dsp", json!({"enabled": false}), &token);
+    assert_eq!(send(ghost).await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn presets_are_listed_saved_replaced_and_deleted() {
+    let (app, _state, token) = make_app_with_state();
+    let send = |request| app.clone().oneshot(request);
+    let list = || async {
+        let resp = send(get("/dsp/presets", &token)).await.unwrap();
+        json_body(resp.into_body())
+            .await
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let builtin = list().await;
+    assert_eq!(builtin.len(), 5);
+    assert!(builtin.iter().all(|p| p["builtin"] == true));
+    assert_eq!(builtin[0]["id"], "neutral");
+
+    let post = |body| {
+        let mut request = put_json("/dsp/presets", body, &token);
+        *request.method_mut() = axum::http::Method::POST;
+        request
+    };
+    let sound = json!({"name": " Patio ", "settings": {
+        "limiter": {"drive_db": 3},
+        "speaker": {"channel_mode": "left"},
+    }});
+    let resp = send(post(sound)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let saved = json_body(resp.into_body()).await;
+    assert_eq!(saved["name"], "Patio");
+    // Crossovers and delays belong to a speaker, not to a sound.
+    assert_eq!(saved["settings"]["speaker"]["channel_mode"], "stereo");
+
+    let again = json!({"name": "patio", "settings": {"limiter": {"drive_db": 5}}});
+    let resp = send(post(again)).await.unwrap();
+    let replaced = json_body(resp.into_body()).await;
+    assert_eq!(replaced["id"], saved["id"]);
+    let presets = list().await;
+    assert_eq!(presets.len(), 6);
+    assert_eq!(presets[5]["settings"]["limiter"]["drive_db"], 5.0);
+
+    for wrong in [
+        json!({"name": "  ", "settings": {}}),
+        json!({"name": "x".repeat(61), "settings": {}}),
+        json!({"name": "Neutral", "settings": {}}),
+        json!({"name": "Loud", "settings": {"limiter": {"drive_db": 99}}}),
+    ] {
+        let resp = send(post(wrong)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let delete = |id: &str| {
+        let mut request = get(&format!("/dsp/presets/{id}"), &token);
+        *request.method_mut() = axum::http::Method::DELETE;
+        request
+    };
+    let id = saved["id"].as_str().unwrap();
+    let status = |resp: axum::response::Response| resp.status();
+    assert_eq!(
+        status(send(delete(id)).await.unwrap()),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        status(send(delete(id)).await.unwrap()),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status(send(delete("neutral")).await.unwrap()),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(list().await.len(), 5);
+}
+
+#[tokio::test]
+async fn a_websocket_gets_the_meters_it_asks_for_when_they_are_heard() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let state = Arc::new(ServerState::new(
+        Arc::new(EventBus::new()),
+        None,
+        vec![],
+        vec![],
+    ));
+    let (auth, token) = test_auth();
+    let ticket = auth.issue_ws_ticket(&token).ok().unwrap();
+    let (port, _server) = start_ws_test_server(state.clone(), auth).await;
+    let request = ws_request(&format!("ws://127.0.0.1:{port}/events"), &ticket);
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+    async fn until(condition: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("did not happen");
+    }
+    let watch =
+        |id: Value| Message::Text(json!({"type": "watch_dsp", "client_id": id}).to_string());
+    ws.send(Message::Text("nonsense".into())).await.unwrap();
+    ws.send(watch(json!("kitchen"))).await.unwrap();
+    until(|| state.meters().is_watched("kitchen")).await;
+
+    let mut meters = sonium_protocol::messages::DspMeters {
+        playout_us: 200_000,
+        ..Default::default()
+    };
+    meters.meters.agc_gain_db = 1.5;
+    let sent = std::time::Instant::now();
+    state.meters().publish("kitchen", &meters, 0);
+    let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+        panic!("expected text");
+    };
+    assert!(sent.elapsed() >= std::time::Duration::from_millis(190));
+    let reading: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reading["type"], "dsp_meters");
+    assert_eq!(reading["client_id"], "kitchen");
+    assert_eq!(reading["meters"]["agc_gain_db"], 1.5);
+
+    ws.send(watch(json!("porch"))).await.unwrap();
+    until(|| state.meters().is_watched("porch") && !state.meters().is_watched("kitchen")).await;
+    drop(ws);
+    until(|| !state.meters().is_watched("porch")).await;
+}
+
 #[tokio::test]
 async fn create_group_rejects_unknown_streams_and_empty_names() {
     for (body, status) in [

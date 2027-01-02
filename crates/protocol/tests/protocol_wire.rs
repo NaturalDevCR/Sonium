@@ -191,6 +191,7 @@ fn hello_full_wire_round_trip() {
         id: "kitchen-pi-1".into(),
         protocol_version: 2,
         udp_port: 0,
+        dsp_version: 1,
     };
     let bytes = wire(&Message::Hello(orig.clone()));
     let (hdr, msg) = parse(&bytes);
@@ -202,6 +203,7 @@ fn hello_full_wire_round_trip() {
         assert_eq!(h.hostname, "kitchen-pi");
         assert_eq!(h.id, "kitchen-pi-1");
         assert_eq!(h.protocol_version, 2);
+        assert_eq!(h.dsp_version, 1);
     } else {
         panic!("expected Hello");
     }
@@ -255,6 +257,9 @@ fn server_settings_json_encoding() {
         observability_enabled: false,
         transport_mode: String::new(),
         server_udp_port: 0,
+        dsp: None,
+        dsp_reserve_ms: 0,
+        dsp_meters: false,
     };
     let (_, msg) = parse(&wire(&Message::ServerSettings(ss)));
 

@@ -11,7 +11,7 @@
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -25,16 +25,24 @@ use crate::announcements::{
     AnnouncementAdmission, AnnouncementError, AnnouncementIntent, AnnouncementLifecycle,
     AnnouncementLimits, AnnouncementRecord, AnnouncementTransition,
 };
+use crate::health_history::HealthHistory;
 use crate::media::{MediaSession, PlayMediaRequest};
 use crate::metadata::StreamMetadata;
-use crate::persistence::{PersistedClient, PersistedGroup, PersistedStream, PersistenceStore};
+use crate::persistence::{
+    PersistedClient, PersistedGroup, PersistedStream, PersistenceStore, SavedState,
+};
+use crate::playback::{NewPlayback, Playback, PlaybackEntry, PlaybackRequest};
 use crate::ws::EventBus;
 use sonium_common::config::validate_client_id;
 use sonium_common::SoniumError;
 use sonium_protocol::messages::{AnnouncementControlV1, EqBand, HealthReport};
 use sonium_transport::TransportMode;
 use std::cmp::Reverse;
+use std::time::Instant;
 use tokio::sync::broadcast;
+
+/// More would only repeat the same.
+const MAX_SOURCE_ERRORS: usize = 20;
 
 // ── Client ────────────────────────────────────────────────────────────────
 
@@ -57,6 +65,9 @@ pub struct ClientInfo {
     pub hostname: String,
     /// Client application name (e.g. `"Sonium"`, `"Snapclient"`).
     pub client_name: String,
+    /// Version of that application, as far as known.
+    #[serde(default)]
+    pub version: String,
     /// Operating system string.
     pub os: String,
     /// CPU architecture.
@@ -91,6 +102,12 @@ pub struct ClientInfo {
     /// Last known NTP clock offset (ms) from health reports — used for group sync.
     #[serde(skip)]
     pub last_clock_offset_ms: Option<i32>,
+    /// Playback this client plays instead of its group's stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_id: Option<String>,
+    /// Speaker processing.
+    #[serde(default)]
+    pub dsp: crate::dsp::ClientDsp,
 }
 
 impl ClientInfo {
@@ -151,6 +168,9 @@ pub struct StreamInfo {
     /// Whether the EQ is enabled for this stream.
     #[serde(default)]
     pub eq_enabled: bool,
+    /// Carries a playback and disappears with it; not selectable as a source.
+    #[serde(default)]
+    pub temporary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +244,12 @@ pub struct ServerState {
     events: Arc<EventBus>,
     start_time: DateTime<Utc>,
     persistence: Option<Arc<PersistenceStore>>,
+    /// Without the built-in ones.
+    dsp_presets: RwLock<Vec<crate::dsp::DspPreset>>,
+    meters: Arc<crate::meters::MeterHub>,
+    health_history: Mutex<HealthHistory>,
+    /// The last errors of every source.
+    source_errors: Mutex<HashMap<String, VecDeque<(Instant, String)>>>,
     /// Held from taking a snapshot until it is on disk, so that concurrent
     /// changes cannot leave the older of two snapshots behind.
     persist_lock: Mutex<()>,
@@ -238,6 +264,9 @@ pub struct ServerState {
     media: RwLock<MediaState>,
     /// Channel to the audio server's media worker (set at startup).
     media_backend: parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<PlayMediaRequest>>>,
+    /// Playbacks by ID. Lock before `clients`, whose `playback_id` is the route.
+    playbacks: Mutex<HashMap<String, PlaybackEntry>>,
+    playback_backend: Mutex<Option<tokio::sync::mpsc::Sender<PlaybackRequest>>>,
 }
 
 /// Runtime-only one-shot media state (never persisted).
@@ -318,6 +347,7 @@ impl ServerState {
                     .map(|s| s.eq_bands.clone())
                     .unwrap_or_default(),
                 eq_enabled: saved_default.is_none_or(|s| s.eq_enabled),
+                temporary: false,
             },
         )]);
 
@@ -350,6 +380,7 @@ impl ServerState {
                                 id: c.id.clone(),
                                 hostname: c.hostname.clone(),
                                 client_name: "Sonium".into(),
+                                version: String::new(),
                                 os: "unknown".into(),
                                 arch: "unknown".into(),
                                 remote_addr: "".into(),
@@ -365,6 +396,8 @@ impl ServerState {
                                 observability_enabled: c.observability_enabled,
                                 health: None,
                                 last_clock_offset_ms: None,
+                                playback_id: None,
+                                dsp: crate::dsp::ClientDsp::restore(c.dsp.as_ref()),
                             },
                         )
                     })
@@ -382,6 +415,10 @@ impl ServerState {
             events,
             start_time: Utc::now(),
             persistence,
+            dsp_presets: RwLock::default(),
+            meters: Arc::default(),
+            health_history: Mutex::default(),
+            source_errors: Mutex::default(),
             persist_lock: Mutex::new(()),
             saved_streams: Mutex::new(saved_streams),
             transport: parking_lot::Mutex::new(TransportState {
@@ -392,6 +429,8 @@ impl ServerState {
             metadata_follows: Mutex::new(HashMap::new()),
             media: RwLock::new(MediaState::default()),
             media_backend: parking_lot::Mutex::new(None),
+            playbacks: Mutex::new(HashMap::new()),
+            playback_backend: Mutex::new(None),
         }
     }
 
@@ -498,6 +537,7 @@ impl ServerState {
                 muted: c.muted,
                 latency_ms: c.latency_ms,
                 observability_enabled: c.observability_enabled,
+                dsp: c.dsp.to_persisted(),
                 group_id: c.group_id.clone(),
                 // Once disconnected, `connected_at` is when that happened.
                 last_seen: if c.is_connected() {
@@ -508,12 +548,17 @@ impl ServerState {
             })
             .collect();
         let mut streams: HashMap<String, PersistedStream> = self.saved_streams.lock().clone();
-        for s in self.streams.read().values() {
+        for s in self.streams.read().values().filter(|s| !s.temporary) {
             streams.insert(s.id.clone(), stream_settings(s));
         }
         let streams: Vec<PersistedStream> = streams.into_values().collect();
 
-        store.save(&groups, &clients, &streams);
+        store.save(&SavedState {
+            groups,
+            clients,
+            streams,
+            dsp_presets: self.dsp_presets.read().clone(),
+        });
     }
 
     fn announcement_clients_in_group(&self, group_id: &str) -> Vec<AnnouncementClient> {
@@ -602,6 +647,13 @@ impl ServerState {
             // The live registry already contains every retained startup entry.
             // Once an entry is evicted or explicitly deleted, its old snapshot
             // must not remain as a second restoration source.
+            let playback_id = existing.as_ref().and_then(|c| c.playback_id.clone());
+            // Whether it can process audio is up to the program that connects now.
+            let dsp = crate::dsp::ClientDsp {
+                supported: false,
+                report: None,
+                ..existing.as_ref().map(|c| c.dsp.clone()).unwrap_or_default()
+            };
             let (volume, muted, latency_ms, group_id, display_name, observability_enabled) =
                 if let Some(client) = existing {
                     (
@@ -626,6 +678,7 @@ impl ServerState {
                 id: id.clone(),
                 hostname: hostname.clone(),
                 client_name: client_name.into(),
+                version: String::new(),
                 os: os.into(),
                 arch: arch.into(),
                 remote_addr: addr.to_string(),
@@ -641,6 +694,8 @@ impl ServerState {
                 observability_enabled,
                 health: None,
                 last_clock_offset_ms: None,
+                playback_id,
+                dsp,
             };
             clients.insert(id.clone(), info.clone());
 
@@ -665,11 +720,14 @@ impl ServerState {
         }
 
         if let Some(evicted) = evicted {
+            self.release_playback_clients(std::slice::from_ref(&evicted.id));
             self.events.emit(crate::ws::Event::ClientDeleted {
                 client_id: evicted.id.clone(),
             });
+            self.health_history.lock().forget(&evicted.id);
             self.notify_client_removed(&evicted.id, evicted.session_generation);
         }
+        self.health_history.lock().connected(&id, Instant::now());
         let session_generation = info.session_generation;
         self.events
             .emit(crate::ws::Event::ClientConnected { client: info });
@@ -705,6 +763,7 @@ impl ServerState {
             }
             client.status = ClientStatus::Disconnected;
             client.connected_at = Utc::now();
+            client.dsp.report = None;
             true
         };
         if disconnected {
@@ -734,12 +793,14 @@ impl ServerState {
             }
             info
         };
+        self.release_playback_clients(std::slice::from_ref(&info.id));
         self.reconcile_announcement_group(&info.group_id, Utc::now().timestamp_millis());
         // Emit while reconnects are still excluded so an old ClientDeleted
         // event can never arrive after the replacement ClientConnected event.
         self.events.emit(crate::ws::Event::ClientDeleted {
             client_id: client_id.into(),
         });
+        self.health_history.lock().forget(client_id);
         self.notify_client_removed(client_id, info.session_generation);
         self.persist();
         true
@@ -776,6 +837,121 @@ impl ServerState {
         } else {
             false
         }
+    }
+
+    fn change_client_dsp(
+        &self,
+        client_id: &str,
+        change: impl FnOnce(&mut crate::dsp::ClientDsp),
+    ) -> Option<crate::dsp::ClientDsp> {
+        let mut clients = self.clients.write();
+        let client = clients.get_mut(client_id)?;
+        let before = client.dsp.clone();
+        change(&mut client.dsp);
+        let dsp = client.dsp.clone();
+        if dsp != before {
+            self.events.emit(crate::ws::Event::ClientDspChanged {
+                client_id: client_id.into(),
+                dsp: dsp.clone(),
+            });
+        }
+        Some(dsp)
+    }
+
+    /// Change the speaker processing of a client. Returns `None` for an unknown client.
+    ///
+    /// The settings must have passed `DspSettings::validate`.
+    pub fn set_client_dsp(
+        &self,
+        client_id: &str,
+        enabled: bool,
+        settings: sonium_protocol::messages::DspSettings,
+    ) -> Option<crate::dsp::ClientDsp> {
+        let dsp = self.change_client_dsp(client_id, |dsp| {
+            dsp.enabled = enabled;
+            dsp.settings = Arc::new(settings);
+            dsp.revision += 1;
+        })?;
+        self.persist();
+        Some(dsp)
+    }
+
+    /// The client that just connected announced which processing it supports.
+    pub fn set_client_dsp_version(&self, client_id: &str, version: u32) {
+        self.change_client_dsp(client_id, |dsp| dsp.supported = version > 0);
+    }
+
+    /// The client reported what its processing does to the timing. Returns `false` if that is
+    /// about settings that have changed since; another report follows then.
+    pub fn report_client_dsp(
+        &self,
+        client_id: &str,
+        report: &sonium_protocol::messages::DspReport,
+    ) -> bool {
+        let mut current = false;
+        self.change_client_dsp(client_id, |dsp| {
+            current = dsp.revision == report.revision;
+            if current {
+                dsp.report = Some(report.clone());
+            }
+        });
+        current
+    }
+
+    /// Live levels of the speaker processing.
+    pub fn meters(&self) -> &Arc<crate::meters::MeterHub> {
+        &self.meters
+    }
+
+    /// Call before accepting connections.
+    pub fn restore_dsp_presets(&self, saved: Vec<crate::dsp::DspPreset>) {
+        *self.dsp_presets.write() = saved;
+    }
+
+    /// The built-in presets, followed by those of the users.
+    pub fn dsp_presets(&self) -> Vec<crate::dsp::DspPreset> {
+        let mut presets = crate::dsp::DspPreset::builtin();
+        presets.extend(self.dsp_presets.read().iter().cloned());
+        presets
+    }
+
+    /// Save a sound under a name. Another one with this name is replaced.
+    pub fn save_dsp_preset(
+        &self,
+        name: &str,
+        settings: sonium_protocol::messages::DspSettings,
+    ) -> Result<crate::dsp::DspPreset, String> {
+        let mut preset = crate::dsp::DspPreset::new(name, settings)?;
+        {
+            let mut presets = self.dsp_presets.write();
+            if let Some(old) = presets.iter_mut().find(|p| p.is_called(&preset.name)) {
+                preset.id.clone_from(&old.id);
+                *old = preset.clone();
+            } else if presets.len() >= crate::dsp::MAX_PRESETS {
+                return Err(format!(
+                    "there are already {} presets",
+                    crate::dsp::MAX_PRESETS
+                ));
+            } else {
+                presets.push(preset.clone());
+            }
+        }
+        self.persist();
+        Ok(preset)
+    }
+
+    /// Returns `false` for an unknown or built-in preset.
+    pub fn delete_dsp_preset(&self, id: &str) -> bool {
+        let deleted = {
+            let mut presets = self.dsp_presets.write();
+            let before = presets.len();
+            presets.retain(|p| p.id != id);
+            presets.len() < before
+        };
+        if deleted {
+            self.persist();
+        }
+        deleted
     }
 
     /// Enable or disable diagnostic health reporting for a client.
@@ -846,8 +1022,56 @@ impl ServerState {
         }
     }
 
+    /// What speakers reported in the last minutes.
+    pub fn health_history(&self) -> parking_lot::MutexGuard<'_, HealthHistory> {
+        self.health_history.lock()
+    }
+
+    /// Remember why a source does not work.
+    pub fn note_source_error(&self, stream_id: &str, error: impl Into<String>) {
+        let mut errors = self.source_errors.lock();
+        let errors = errors.entry(stream_id.to_owned()).or_default();
+        errors.push_back((Instant::now(), error.into()));
+        if errors.len() > MAX_SOURCE_ERRORS {
+            errors.pop_front();
+        }
+    }
+
+    pub fn source_errors(&self, stream_id: &str, since: Option<Instant>) -> Vec<String> {
+        let errors = self.source_errors.lock();
+        let errors = errors.get(stream_id).into_iter().flatten();
+        errors
+            .filter(|(at, _)| since.is_none_or(|since| *at >= since))
+            .map(|(_, error)| error.clone())
+            .collect()
+    }
+
+    pub fn set_client_version(&self, client_id: &str, version: String) {
+        if let Some(client) = self.clients.write().get_mut(client_id) {
+            client.version = version;
+        }
+    }
+
     /// Update health metrics for a client and push to UI.
     pub fn set_client_health(&self, client_id: &str, health: HealthReport) -> bool {
+        self.set_client_health_at(client_id, health, Instant::now())
+    }
+
+    /// Like [`Self::set_client_health`], for a report that arrived at this time.
+    pub fn set_client_health_at(
+        &self,
+        client_id: &str,
+        health: HealthReport,
+        now: Instant,
+    ) -> bool {
+        let stream_id = self.client_music_stream_id(client_id).filter(|id| {
+            let streams = self.streams.read();
+            let status = streams.get(id).map(|stream| &stream.status);
+            status.is_some_and(|status| *status == StreamStatus::Playing)
+        });
+        self.health_history
+            .lock()
+            .record(client_id, stream_id.as_deref(), &health, now);
         let mut clients = self.clients.write();
         if let Some(c) = clients.get_mut(client_id) {
             c.health = Some(health.clone());
@@ -1027,16 +1251,17 @@ impl ServerState {
     /// Change which stream a group is playing.
     pub fn set_group_stream(&self, group_id: &str, stream_id: &str) -> bool {
         let mut groups = self.groups.write();
-        if !self.streams.read().contains_key(stream_id) {
+        if !matches!(self.streams.read().get(stream_id), Some(s) if !s.temporary) {
             return false;
         }
         if let Some(g) = groups.get_mut(group_id) {
             g.stream_id = stream_id.into();
             let members = g.client_ids.clone();
             drop(groups);
-            // Picking a source explicitly interrupts any announcement/media
-            // playing on this group.
+            // Picking a source explicitly interrupts any announcement or
+            // playback on this group.
             self.release_media_clients(&members);
+            self.release_playback_clients(&members);
             self.events.emit(crate::ws::Event::GroupStreamChanged {
                 group_id: group_id.into(),
                 stream_id: stream_id.into(),
@@ -1299,6 +1524,15 @@ impl ServerState {
         if let Some(route) = self.media.read().overrides.get(client_id) {
             return Some(route.stream_id.clone());
         }
+        self.client_music_stream_id(client_id)
+    }
+
+    /// The music of a client, ignoring announcements: its playback, else the
+    /// stream of its group.
+    pub fn client_music_stream_id(&self, client_id: &str) -> Option<String> {
+        if let Some(playback_id) = &self.clients.read().get(client_id)?.playback_id {
+            return Some(playback_id.clone());
+        }
         self.client_group_stream_id(client_id)
     }
 
@@ -1489,6 +1723,196 @@ impl ServerState {
         self.media.read().sessions.values().cloned().collect()
     }
 
+    // ── Playbacks ─────────────────────────────────────────────────────────
+
+    /// Install the audio server's playback worker channel.
+    pub fn set_playback_backend(&self, tx: tokio::sync::mpsc::Sender<PlaybackRequest>) {
+        *self.playback_backend.lock() = Some(tx);
+    }
+
+    pub fn playback_backend(&self) -> Option<tokio::sync::mpsc::Sender<PlaybackRequest>> {
+        self.playback_backend.lock().clone()
+    }
+
+    /// Register a playback that has no audio yet. Its speakers keep playing
+    /// what they do until [`start_playback`][Self::start_playback].
+    pub fn prepare_playback(&self, new: NewPlayback) -> Playback {
+        let stream = StreamInfo {
+            id: new.id.clone(),
+            display_name: Some(new.name.clone()),
+            codec: new.codec,
+            format: new.format,
+            source: new.url.clone(),
+            buffer_ms: new.buffer_ms,
+            buffer_ms_overridden: false,
+            chunk_ms: new.chunk_ms,
+            chunk_ms_overridden: false,
+            idle_timeout_ms: None,
+            silence_on_idle: false,
+            status: StreamStatus::Idle,
+            recovery: None,
+            metadata: None,
+            eq_bands: vec![],
+            eq_enabled: false,
+            temporary: true,
+        };
+        self.streams.write().insert(new.id.clone(), stream.clone());
+        let entry = PlaybackEntry {
+            name: new.name,
+            url: new.url,
+            client_ids: new.client_ids,
+            heard_from: None,
+        };
+        let playback = entry.snapshot(&new.id);
+        {
+            let mut playbacks = self.playbacks.lock();
+            // An older playback that has no audio yet must not take the
+            // speakers back when it finally does.
+            for other in playbacks.values_mut() {
+                if other.heard_from.is_none() {
+                    other.client_ids.retain(|c| !entry.client_ids.contains(c));
+                }
+            }
+            playbacks.insert(new.id, entry);
+        }
+        self.events.emit(crate::ws::Event::StreamAdded { stream });
+        playback
+    }
+
+    /// Move the speakers of a prepared playback to it. `heard_in` is how long
+    /// it takes until they play the first sample. `false` if nobody is left.
+    pub fn start_playback(&self, id: &str, heard_in: std::time::Duration) -> bool {
+        let mut playbacks = self.playbacks.lock();
+        let Some(entry) = playbacks.get_mut(id).filter(|e| !e.client_ids.is_empty()) else {
+            return false;
+        };
+        entry.heard_from = Some(std::time::Instant::now() + heard_in);
+        let client_ids = entry.client_ids.clone();
+        let playback = entry.snapshot(id);
+        self.route_playback_clients(&mut playbacks, &client_ids, Some(id));
+        drop(playbacks);
+        self.set_stream_status(id, StreamStatus::Playing);
+        self.events
+            .emit(crate::ws::Event::PlaybackStarted { playback });
+        true
+    }
+
+    /// Add and remove speakers without interrupting the others. Returns
+    /// `false` if the playback does not exist.
+    pub fn update_playback_clients(&self, id: &str, add: &[String], remove: &[String]) -> bool {
+        let mut playbacks = self.playbacks.lock();
+        let Some(entry) = playbacks.get_mut(id) else {
+            return false;
+        };
+        let playing = entry.heard_from.is_some();
+        entry.client_ids.retain(|c| !remove.contains(c));
+        for client_id in add {
+            if !entry.client_ids.contains(client_id) {
+                entry.client_ids.push(client_id.clone());
+            }
+        }
+        if playing {
+            let leaving = self.clients_on_playback(id, remove);
+            self.route_playback_clients(&mut playbacks, &leaving, None);
+            self.route_playback_clients(&mut playbacks, add, Some(id));
+        }
+        true
+    }
+
+    /// Stop any playback on these clients, e.g. because the user picked a
+    /// source. A playback ends once it has no clients left.
+    pub fn release_playback_clients(&self, client_ids: &[String]) {
+        let mut playbacks = self.playbacks.lock();
+        for entry in playbacks.values_mut() {
+            entry.client_ids.retain(|c| !client_ids.contains(c));
+        }
+        self.route_playback_clients(&mut playbacks, client_ids, None);
+    }
+
+    /// End a playback; its clients return to their group's stream.
+    pub fn end_playback(&self, id: &str, error: Option<String>) -> bool {
+        let mut playbacks = self.playbacks.lock();
+        let Some(entry) = playbacks.remove(id) else {
+            return false;
+        };
+        // First, so the clients returning to their group are seen as part of
+        // the end and not as leaving on their own.
+        self.events.emit(crate::ws::Event::PlaybackFinished {
+            playback_id: id.into(),
+            error,
+        });
+        let leaving = self.clients_on_playback(id, &entry.client_ids);
+        self.route_playback_clients(&mut playbacks, &leaving, None);
+        drop(playbacks);
+        self.unregister_stream(id);
+        self.events.emit(crate::ws::Event::StreamRemoved {
+            stream_id: id.into(),
+        });
+        true
+    }
+
+    /// Number of clients a playback has, or will have once it starts.
+    pub fn playback_client_count(&self, id: &str) -> usize {
+        self.playbacks
+            .lock()
+            .get(id)
+            .map_or(0, |entry| entry.client_ids.len())
+    }
+
+    pub fn all_playbacks(&self) -> Vec<Playback> {
+        self.playbacks
+            .lock()
+            .iter()
+            .map(|(id, entry)| entry.snapshot(id))
+            .collect()
+    }
+
+    fn clients_on_playback(&self, id: &str, client_ids: &[String]) -> Vec<String> {
+        let clients = self.clients.read();
+        client_ids
+            .iter()
+            .filter(|c| {
+                clients
+                    .get(*c)
+                    .is_some_and(|c| c.playback_id.as_deref() == Some(id))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Route clients to a playback or back to their group, and take them out
+    /// of the playbacks they leave.
+    fn route_playback_clients(
+        &self,
+        playbacks: &mut HashMap<String, PlaybackEntry>,
+        client_ids: &[String],
+        playback_id: Option<&str>,
+    ) {
+        for (id, entry) in playbacks.iter_mut() {
+            if playback_id.is_some() && playback_id != Some(id) {
+                entry.client_ids.retain(|c| !client_ids.contains(c));
+            }
+        }
+        let mut changed = Vec::new();
+        {
+            let mut clients = self.clients.write();
+            for client_id in client_ids {
+                if let Some(client) = clients.get_mut(client_id) {
+                    if client.playback_id.as_deref() != playback_id {
+                        client.playback_id = playback_id.map(str::to_owned);
+                        changed.push(client_id.clone());
+                    }
+                }
+            }
+        }
+        for client_id in changed {
+            self.events.emit(crate::ws::Event::ClientPlaybackChanged {
+                client_id,
+                playback_id: playback_id.map(str::to_owned),
+            });
+        }
+    }
+
     /// Register a new stream in the state (idempotent — updates status if already exists).
     #[allow(clippy::too_many_arguments)]
     pub fn register_stream(
@@ -1550,6 +1974,7 @@ impl ServerState {
                     metadata: None,
                     eq_bands,
                     eq_enabled,
+                    temporary: false,
                 }
             });
     }
@@ -1639,6 +2064,20 @@ impl ServerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_zone_keeps_its_name_and_source_over_a_restart() {
+        let state = ServerState::new(Arc::new(EventBus::new()), None, vec![], vec![]);
+        state.restore_groups(vec![PersistedGroup {
+            id: "default".into(),
+            name: "Living room".into(),
+            stream_id: "radio".into(),
+        }]);
+        let groups = state.all_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Living room");
+        assert_eq!(groups[0].stream_id, "radio");
+    }
 
     fn song(title: &str) -> Option<StreamMetadata> {
         Some(StreamMetadata {
@@ -1758,6 +2197,180 @@ mod tests {
         assert!(s.set_group_stream("default", "default"));
         assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
         assert_eq!(s.media_client_count("m1"), 0);
+    }
+
+    fn prepare(s: &ServerState, id: &str, clients: &[&str]) {
+        s.prepare_playback(NewPlayback {
+            id: id.into(),
+            name: "Music Assistant".into(),
+            url: "http://ma.local/flow.flac".into(),
+            client_ids: clients.iter().map(|c| c.to_string()).collect(),
+            codec: "opus".into(),
+            format: "48000:16:2".into(),
+            buffer_ms: 1000,
+            chunk_ms: 20,
+        });
+    }
+
+    fn play(s: &ServerState, id: &str, clients: &[&str]) {
+        prepare(s, id, clients);
+        assert!(s.start_playback(id, std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn a_playback_replaces_the_zone_source_until_it_ends() {
+        let s = state();
+        connect(&s, "a");
+        connect(&s, "b");
+        prepare(&s, "play-1", &["a"]);
+        // Nothing changes for the listeners until there is audio.
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+
+        s.start_playback("play-1", std::time::Duration::ZERO);
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-1"));
+        assert_eq!(s.client_stream_id("b").as_deref(), Some("default"));
+        assert_eq!(s.client_group_stream_id("a").as_deref(), Some("default"));
+
+        assert!(s.end_playback("play-1", None));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+        assert!(s.all_playbacks().is_empty());
+        assert!(!s.all_streams().iter().any(|stream| stream.id == "play-1"));
+        assert!(!s.end_playback("play-1", None));
+    }
+
+    #[test]
+    fn an_announcement_returns_to_the_playback_it_interrupted() {
+        let s = state();
+        connect(&s, "a");
+        play(&s, "play-1", &["a"]);
+        s.begin_media(media("doorbell", &["a"], Some(60)));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("doorbell"));
+        assert_eq!(s.client_music_stream_id("a").as_deref(), Some("play-1"));
+
+        s.end_media("doorbell");
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-1"));
+        assert_eq!(s.playback_client_count("play-1"), 1);
+    }
+
+    #[test]
+    fn speakers_join_and_leave_a_running_playback() {
+        let s = state();
+        for id in ["a", "b", "c"] {
+            connect(&s, id);
+        }
+        play(&s, "play-1", &["a", "b"]);
+        let ids = |ids: &[&str]| ids.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+
+        assert!(s.update_playback_clients("play-1", &ids(&["c"]), &ids(&["a"])));
+        assert_eq!(s.all_playbacks()[0].client_ids, ids(&["b", "c"]));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+        assert_eq!(s.client_stream_id("c").as_deref(), Some("play-1"));
+        assert!(!s.update_playback_clients("nope", &ids(&["a"]), &[]));
+    }
+
+    #[test]
+    fn a_newer_playback_takes_over_even_if_the_older_one_is_slower_to_start() {
+        let s = state();
+        connect(&s, "a");
+        prepare(&s, "slow", &["a"]);
+        prepare(&s, "newer", &["a"]);
+        assert!(s.start_playback("newer", std::time::Duration::ZERO));
+        assert_eq!(s.playback_client_count("slow"), 0);
+        s.start_playback("slow", std::time::Duration::ZERO);
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn a_running_playback_keeps_its_speakers_until_the_next_one_has_audio() {
+        let s = state();
+        connect(&s, "a");
+        play(&s, "play-1", &["a"]);
+        prepare(&s, "play-2", &["a"]);
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-1"));
+        s.start_playback("play-2", std::time::Duration::ZERO);
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-2"));
+        assert_eq!(s.playback_client_count("play-1"), 0);
+        // The old one ends afterwards and must not take the speaker along.
+        s.end_playback("play-1", None);
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-2"));
+    }
+
+    /// So that applications can tell an end from a speaker that left.
+    #[test]
+    fn the_end_of_a_playback_is_announced_before_its_speakers_return() {
+        let s = state();
+        connect(&s, "a");
+        play(&s, "play-1", &["a"]);
+        let mut events = s.events().subscribe();
+        s.end_playback("play-1", None);
+        let mut order = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                crate::ws::Event::PlaybackFinished { .. } => order.push("finished"),
+                crate::ws::Event::ClientPlaybackChanged { .. } => order.push("returned"),
+                crate::ws::Event::StreamRemoved { .. } => order.push("removed"),
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["finished", "returned", "removed"]);
+    }
+
+    #[test]
+    fn selecting_a_group_source_or_deleting_the_speaker_ends_its_playback() {
+        let s = state();
+        connect(&s, "a");
+        connect(&s, "b");
+        play(&s, "play-1", &["a", "b"]);
+        s.client_disconnected("b");
+        assert!(s.delete_client("b"));
+        assert_eq!(s.playback_client_count("play-1"), 1);
+
+        assert!(s.set_group_stream("default", "default"));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+        assert_eq!(s.playback_client_count("play-1"), 0);
+    }
+
+    #[test]
+    fn a_speaker_that_reconnects_rejoins_the_playback() {
+        let s = state();
+        connect(&s, "a");
+        play(&s, "play-1", &["a"]);
+        s.client_disconnected("a");
+        connect(&s, "a");
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-1"));
+    }
+
+    #[test]
+    fn a_playback_stream_cannot_be_picked_as_a_zone_source_nor_is_it_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistence = Arc::new(PersistenceStore::new(dir.path()));
+        let s = ServerState::new(
+            Arc::new(EventBus::new()),
+            Some(persistence.clone()),
+            vec![],
+            vec![],
+        );
+        connect(&s, "a");
+        play(&s, "play-1", &["a"]);
+        assert!(!s.set_group_stream("default", "play-1"));
+        s.set_volume("a", 40, false);
+        assert!(!persistence
+            .load()
+            .streams
+            .iter()
+            .any(|st| st.id == "play-1"));
+    }
+
+    #[test]
+    fn elapsed_time_counts_what_listeners_have_heard() {
+        let s = state();
+        connect(&s, "a");
+        prepare(&s, "play-1", &["a"]);
+        assert_eq!(s.all_playbacks()[0].elapsed_ms, None);
+        s.start_playback("play-1", std::time::Duration::from_secs(60));
+        // The first sample is still on its way through the buffers.
+        let elapsed = s.all_playbacks()[0].elapsed_ms.unwrap();
+        assert!((-60_000..-59_000).contains(&elapsed), "{elapsed}");
     }
 
     #[test]
@@ -1980,6 +2593,7 @@ mod tests {
             muted: false,
             latency_ms: 0,
             observability_enabled: false,
+            dsp: None,
             group_id: "default".into(),
             last_seen: Utc::now(),
         }];
@@ -2138,7 +2752,7 @@ mod tests {
             done_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             "deletion must finish instead of recursively locking clients during persistence"
         );
-        let (_, clients, _) = persistence.load();
+        let clients = persistence.load().clients;
         assert!(
             clients.is_empty(),
             "deleted client must not remain persisted"
@@ -2164,6 +2778,58 @@ mod tests {
     }
 
     #[test]
+    fn speaker_processing_survives_a_restart_and_reports_do_not() {
+        use sonium_protocol::messages::{DspReport, DspSettings};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PersistenceStore::new(dir.path()));
+        let new = |clients| {
+            ServerState::new(
+                Arc::new(EventBus::new()),
+                Some(store.clone()),
+                clients,
+                vec![],
+            )
+        };
+        let s = new(vec![]);
+        connect(&s, "pi-1");
+        s.set_client_dsp_version("pi-1", 1);
+        let mut settings = DspSettings::default();
+        settings.speaker.channels[0].delay_ms = 3.0;
+        let revision = s
+            .set_client_dsp("pi-1", true, settings.clone())
+            .unwrap()
+            .revision;
+        let mut report = DspReport {
+            revision: revision + 1,
+            active: true,
+            latency_us: 5_146,
+            sample_rate: 48_000,
+            error: None,
+        };
+        assert!(!s.report_client_dsp("pi-1", &report), "other settings");
+        assert_eq!(s.get_client("pi-1").unwrap().dsp.latency_us(), 0);
+        report.revision = revision;
+        assert!(s.report_client_dsp("pi-1", &report));
+        assert_eq!(s.get_client("pi-1").unwrap().dsp.latency_us(), 5_146);
+
+        let generation = s.get_client("pi-1").unwrap().session_generation;
+        s.client_disconnected_generation("pi-1", generation);
+        assert_eq!(s.get_client("pi-1").unwrap().dsp.report, None);
+
+        s.save_dsp_preset("Patio", settings.clone()).unwrap();
+
+        let saved = store.load();
+        let restarted = new(saved.clients);
+        restarted.restore_dsp_presets(saved.dsp_presets);
+        let presets = restarted.dsp_presets();
+        assert_eq!(presets.last().unwrap().name, "Patio");
+        assert!(!presets.last().unwrap().builtin);
+        let dsp = restarted.get_client("pi-1").unwrap().dsp;
+        assert!(dsp.enabled && !dsp.supported && dsp.report.is_none());
+        assert_eq!(*dsp.settings, settings);
+    }
+
+    #[test]
     fn client_restored_from_persisted_state() {
         let saved_clients = vec![PersistedClient {
             id: "pi-1".into(),
@@ -2173,6 +2839,7 @@ mod tests {
             muted: true,
             latency_ms: 50,
             observability_enabled: false,
+            dsp: None,
             group_id: "default".into(),
             last_seen: Utc::now(),
         }];
@@ -2200,6 +2867,7 @@ mod tests {
             muted: true,
             latency_ms: 50,
             observability_enabled: true,
+            dsp: None,
             group_id: "default".into(),
             last_seen: Utc::now(),
         };
@@ -2311,6 +2979,7 @@ mod tests {
             muted: false,
             latency_ms: 0,
             observability_enabled: false,
+            dsp: None,
             group_id: group.into(),
             last_seen: "2020-01-01T00:00:00Z".parse().unwrap(),
         }
@@ -2415,7 +3084,7 @@ mod tests {
         assert_eq!(stream_ids(&s), ["radio"]);
         assert_eq!(s.get_group("default").unwrap().stream_id, "radio");
         connect(&s, "a");
-        let (_, _, streams) = store.load();
+        let streams = store.load().streams;
         assert!(streams.iter().any(|s| s.id == "attic" && s.eq_enabled));
     }
 
@@ -2432,7 +3101,7 @@ mod tests {
             vec![],
         );
         connect(&s, "new");
-        let (_, clients, _) = store.load();
+        let clients = store.load().clients;
         let old = clients.iter().find(|c| c.id == "old").unwrap();
         assert_eq!(old.last_seen, last_seen);
     }

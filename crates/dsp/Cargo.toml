@@ -1,0 +1,15 @@
+[package]
+name = "sonium-dsp"
+description = "Real-time audio processing of one speaker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustfft    = "6"
+serde      = { workspace = true }
+thiserror  = { workspace = true }
+
+[dev-dependencies]
+ebur128    = "0.1"
+serde_json = { workspace = true }

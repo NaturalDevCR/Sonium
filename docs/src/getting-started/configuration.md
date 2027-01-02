@@ -196,6 +196,10 @@ idle_timeout_ms = 3000
 silence_on_idle = true
 ```
 
+Arguments are separated by `&`. Write `%26` for an `&` that belongs to an
+argument, as in many radio addresses: `https://example.com/live?a=1%26b=2`. The
+form in the web UI does this by itself.
+
 If the process output closes, Sonium restarts the external source with backoff.
 For ordinary file and FIFO paths, Sonium reports `recovering` with retry context
 and reopens after producer disconnects, path recreation, or file replacement.
@@ -314,6 +318,25 @@ SONIUM_CONTROL_PORT=1711 \
 SONIUM_LOG=debug \
   sonium-server
 ```
+
+## Backups
+
+The server keeps backups in `backups/` next to `sonium.toml`: one every day (the
+last 14) and one before every change of the configuration or restore (the last
+10). Those made by hand or uploaded stay until you delete them. They are on the
+same disk as the server, so download one from *Settings → Backups* now and then.
+
+A backup contains the configuration, zones, speakers, sound and users. Sources
+may have passwords in their address, so keep the file in a safe place. Users are
+only in the download if you ask for them.
+
+Restoring shows what would change, lets you choose the parts, and happens when
+the server restarts. If it does not start with the restored files, the next
+start returns to those from before. This needs a service that is started again
+after a failure, as the one of the installer and the Docker example are.
+
+To move to another server, download a backup with its users, install Sonium
+there, and upload and restore it.
 
 ## Logs and Restart Behavior
 

@@ -56,7 +56,7 @@ Message::from_payload()
     │     ▼
     │  Decoder::decode()          Opus → Vec<i16>
     │     │
-    │     │  playout_us = chunk.timestamp - clock_offset + latency_ms
+    │     │  playout_us = chunk.timestamp + buffer_ms - latency_ms - dsp_latency
     │     ▼
     │  SyncBuffer::push(PcmChunk { playout_us, samples })
     │
@@ -87,7 +87,7 @@ Every `WireChunk` carries an absolute playout timestamp in the **server's
 clock** with 1-µs resolution.  The client converts it to local time using:
 
 ```
-local_playout_us = chunk.timestamp_us - clock_offset_us + latency_offset_us
+local_playout_us = chunk.timestamp_us - clock_offset_us + buffer_us - latency_offset_us - dsp_latency_us
 ```
 
 `clock_offset_us` is updated every second by the `TimeProvider` and represents
