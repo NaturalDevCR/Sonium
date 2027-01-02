@@ -64,7 +64,7 @@ pub struct ServerSettings {
     #[serde(default)]
     pub output_prefill_ms: u32,
     /// Additional client-specific latency offset in milliseconds
-    /// (positive = play later, useful to compensate for Bluetooth delay).
+    /// (positive = play earlier, to make up for a delay after the DAC such as Bluetooth).
     pub latency: i32,
     /// Playback volume (0 – 100).
     pub volume: u8,
@@ -86,6 +86,12 @@ pub struct ServerSettings {
     /// Server UDP port for RTP/UDP media delivery (`0` = not available).
     #[serde(default)]
     pub server_udp_port: u16,
+    /// Speaker processing of this client, if it supports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsp: Option<super::DspConfig>,
+    /// Part of `buffer_ms` that makes up for the speaker processing of the clients of the stream.
+    #[serde(default)]
+    pub dsp_reserve_ms: u32,
 }
 
 impl Default for ServerSettings {
@@ -101,6 +107,8 @@ impl Default for ServerSettings {
             observability_enabled: false,
             transport_mode: String::new(),
             server_udp_port: 0,
+            dsp: None,
+            dsp_reserve_ms: 0,
         }
     }
 }

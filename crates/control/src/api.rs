@@ -35,6 +35,7 @@ pub fn router(state: AppState) -> Router {
     let read_routes = Router::new()
         .route("/status", get(get_status))
         .route("/clients", get(get_clients))
+        .route("/clients/:id/dsp", get(get_client_dsp))
         .route("/groups", get(get_groups))
         .route("/streams", get(get_streams))
         .route("/media", get(get_media))
@@ -50,6 +51,7 @@ pub fn router(state: AppState) -> Router {
     let write_routes = Router::new()
         .route("/clients/:id/volume", patch(patch_volume))
         .route("/clients/:id/latency", patch(patch_latency))
+        .route("/clients/:id/dsp", put(put_client_dsp))
         .route("/clients/:id/observability", patch(patch_observability))
         .route("/clients/:id/group", patch(patch_client_group))
         .route("/clients/:id/name", patch(patch_client_name))
@@ -197,6 +199,51 @@ async fn patch_latency(
         StatusCode::NO_CONTENT.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+#[derive(Serialize)]
+struct ClientDspView {
+    #[serde(flatten)]
+    dsp: crate::dsp::ClientDsp,
+    settings: sonium_protocol::messages::DspSettings,
+}
+
+impl From<crate::dsp::ClientDsp> for ClientDspView {
+    fn from(dsp: crate::dsp::ClientDsp) -> Self {
+        Self {
+            settings: (*dsp.settings).clone(),
+            dsp,
+        }
+    }
+}
+
+async fn get_client_dsp(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    match s.get_client(&id) {
+        Some(client) => Json(ClientDspView::from(client.dsp)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Settings that are left out get their default value.
+#[derive(Deserialize)]
+struct ClientDspBody {
+    enabled: bool,
+    #[serde(default)]
+    settings: sonium_protocol::messages::DspSettings,
+}
+
+async fn put_client_dsp(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ClientDspBody>,
+) -> Response {
+    if let Err(error) = body.settings.validate() {
+        return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
+    }
+    match s.set_client_dsp(&id, body.enabled, body.settings) {
+        Some(dsp) => Json(ClientDspView::from(dsp)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 

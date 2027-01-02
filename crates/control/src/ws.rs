@@ -37,6 +37,11 @@ pub enum Event {
         client_id: String,
         latency_ms: i32,
     },
+    /// The speaker processing of a client was changed, or it reported another latency.
+    ClientDspChanged {
+        client_id: String,
+        dsp: crate::dsp::ClientDsp,
+    },
     ClientObservabilityChanged {
         client_id: String,
         enabled: bool,

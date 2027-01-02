@@ -984,3 +984,46 @@ async fn playbacks_reject_unusable_requests() {
         assert_eq!(resp.await.unwrap().status(), StatusCode::NOT_FOUND);
     }
 }
+
+#[tokio::test]
+async fn client_dsp_is_read_changed_and_validated() {
+    let (app, state, token) = make_app_with_state();
+    connect(&state, "kitchen");
+    state.set_client_dsp_version("kitchen", 1);
+    let uri = "/clients/kitchen/dsp";
+    let send = |request| app.clone().oneshot(request);
+
+    let resp = send(get(uri, &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dsp = json_body(resp.into_body()).await;
+    assert_eq!(dsp["supported"], true);
+    assert_eq!(dsp["enabled"], false);
+    assert_eq!(dsp["settings"]["eq"]["bands"].as_array().unwrap().len(), 10);
+
+    let mut events = state.events().subscribe();
+    let body = json!({"enabled": true, "settings": {
+        "eq": {"bands": [{"enabled": true, "kind": "bell", "freq": 80, "gain_db": -6, "q": 4}]},
+        "speaker": {"channel_mode": "mono"},
+    }});
+    let resp = send(put_json(uri, body, &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dsp = json_body(resp.into_body()).await;
+    assert_eq!(dsp["settings"]["eq"]["bands"][0]["gain_db"], -6.0);
+    assert_eq!(dsp["settings"]["speaker"]["channel_mode"], "mono");
+    assert_eq!(dsp["settings"]["limiter"]["enabled"], true, "default");
+    let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    assert_eq!(event["type"], "client_dsp_changed");
+    assert_eq!(event["dsp"]["enabled"], true);
+
+    // The list only says what every view needs.
+    let resp = send(get("/clients", &token)).await.unwrap();
+    let clients = json_body(resp.into_body()).await;
+    assert_eq!(clients[0]["dsp"]["enabled"], true);
+    assert!(clients[0]["dsp"].get("settings").is_none());
+
+    let wrong = json!({"enabled": true, "settings": {"limiter": {"drive_db": 99}}});
+    let resp = send(put_json(uri, wrong, &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let ghost = put_json("/clients/ghost/dsp", json!({"enabled": false}), &token);
+    assert_eq!(send(ghost).await.unwrap().status(), StatusCode::NOT_FOUND);
+}

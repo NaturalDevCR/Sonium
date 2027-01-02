@@ -30,6 +30,7 @@ sonium/
 │   │       ├── pcm.rs             Raw PCM passthrough
 │   │       └── opus.rs            Opus encoder/decoder (via audiopus)
 │   │
+│   ├── dsp/                    ← sonium-dsp (speaker processing)
 │   └── sync/                   ← sonium-sync
 │       └── src/
 │           ├── time_provider.rs   NTP-like offset estimator (200-sample median)
@@ -71,7 +72,7 @@ sonium-client ─┬─► sonium-common
                └─► sonium-sync
 ```
 
-`sonium-common` and `sonium-protocol` have no Sonium-internal dependencies —
+`sonium-common` and `sonium-dsp` have no Sonium-internal dependencies —
 they are the foundation everything else builds on.
 
 ## Crate responsibilities
@@ -79,8 +80,9 @@ they are the foundation everything else builds on.
 | Crate | Depends on | Has I/O? |
 |---|---|---|
 | `sonium-common` | external only | No |
-| `sonium-protocol` | `sonium-common` | No |
+| `sonium-protocol` | `sonium-common`, `sonium-dsp` (settings) | No |
 | `sonium-codec` | `sonium-common`, `sonium-protocol` | No |
+| `sonium-dsp` | external only | No |
 | `sonium-sync` | `sonium-common` | No |
 | `sonium-server` | all crates | Yes (TCP, stdin) |
 | `sonium-client` | all crates | Yes (TCP, audio) |

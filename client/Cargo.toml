@@ -15,6 +15,7 @@ path = "src/lib.rs"
 [dependencies]
 sonium-common    = { path = "../crates/common" }
 sonium-protocol  = { path = "../crates/protocol" }
+sonium-dsp       = { path = "../crates/dsp" }
 sonium-codec     = { path = "../crates/codec" }
 sonium-sync      = { path = "../crates/sync" }
 sonium-control   = { path = "../crates/control" }

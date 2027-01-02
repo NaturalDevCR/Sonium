@@ -40,12 +40,12 @@ use sonium_common::{
     config::{validate_client_id, ProtocolError, ServerConfig},
     SoniumError,
 };
-use sonium_control::{ws::Event, ServerState};
+use sonium_control::{state::StreamStatus, ws::Event, ServerState};
 use sonium_protocol::{
     header::{validate_payload_size, HEADER_SIZE},
     messages::{
         jitter_warning_ms, low_buffer_warning_ms, AnnouncementControlV1, AudioHealthState,
-        HealthReport, Message, ServerSettings, TimeMsg,
+        DspReport, HealthReport, Message, ServerSettings, TimeMsg,
     },
     MessageHeader, MessageType, Timestamp,
 };
@@ -388,7 +388,7 @@ pub async fn handle(
     }
 
     let hello_msg = read_message(&mut stream).await?;
-    let (client_id, hostname, client_name, os, arch, proto_ver, hello_udp_port) =
+    let (client_id, hostname, client_name, os, arch, proto_ver, hello_udp_port, dsp_version) =
         if let Message::Hello(h) = &hello_msg {
             debug!(%peer, id = %h.id, udp_port = h.udp_port, "Hello received");
             (
@@ -399,6 +399,7 @@ pub async fn handle(
                 h.arch.clone(),
                 h.protocol_version,
                 h.udp_port,
+                h.dsp_version,
             )
         } else {
             return Err(anyhow::anyhow!(
@@ -418,6 +419,7 @@ pub async fn handle(
         peer,
         proto_ver,
     )?;
+    state.set_client_dsp_version(&client_id, dsp_version);
     metrics::register_client_session(&client_id, session_generation);
     metrics::TOTAL_CONNECTIONS.inc();
     metrics::CONNECTED_CLIENTS.inc();
@@ -500,16 +502,6 @@ async fn session_loop(
         }
     }
 
-    let init_vol = state.effective_volume(client_id).unwrap_or((100, false));
-    let init_client = state.get_client(client_id);
-    let init_latency = init_client.as_ref().map(|c| c.latency_ms).unwrap_or(0);
-    let init_observability = init_client
-        .as_ref()
-        .map(|c| c.observability_enabled)
-        .unwrap_or(false);
-    let (init_eq_bands, init_eq_enabled) = state.get_stream_eq(&stream_id).unwrap_or_default();
-
-    // Send initial ServerSettings.
     let mut buffer = SessionBuffer::new(bc.as_ref().map(|b| b.buffer.clone()), &cfg);
 
     // Determine transport mode from runtime state (operator-mutable via API).
@@ -587,27 +579,18 @@ async fn session_loop(
     };
 
     // Queue initial ServerSettings via control channel.
-    {
-        let settings = ServerSettings {
-            buffer_ms: buffer.ms() as i32,
-            output_prefill_ms: cfg.server.audio.output_prefill_ms,
-            latency: init_latency,
-            volume: init_vol.0,
-            muted: init_vol.1,
-            eq_bands: init_eq_bands,
-            eq_enabled: init_eq_enabled,
-            observability_enabled: init_observability,
-            transport_mode: effective_mode.to_string(),
-            server_udp_port,
-        };
-        let mut hdr = MessageHeader::new(MessageType::ServerSettings, 0);
-        hdr.id = next_id();
-        queue_control_frame(
-            &ctrl_tx,
-            Message::ServerSettings(settings).encode_with_header(hdr),
-        )?;
-        info!(%peer, buffer_ms = buffer.ms(), "ServerSettings sent to client");
-    }
+    let settings = current_settings(
+        &state,
+        client_id,
+        &stream_id,
+        &buffer,
+        &cfg,
+        &effective_mode,
+        server_udp_port,
+    );
+    let mut dsp_revision = settings.dsp.as_ref().map(|dsp| dsp.revision);
+    push_settings(&ctrl_tx, settings)?;
+    info!(%peer, buffer_ms = buffer.ms(), "ServerSettings sent to client");
 
     info!(%peer, stream = %stream_id, transport = %effective_mode, "Session ready");
     metrics::observe_active_transport(client_id, &effective_mode.to_string());
@@ -872,31 +855,30 @@ async fn session_loop(
                         bc = None;
                     }
 
-                    Ok(Event::VolumeChanged { client_id: cid, volume, muted })
+                    Ok(Event::VolumeChanged { client_id: cid, .. } | Event::LatencyChanged { client_id: cid, .. })
                         if cid == client_id =>
                     {
-                        // A temporary announcement volume wins until the media ends.
-                        let (volume, muted) = state.effective_volume(client_id).unwrap_or((volume, muted));
-                        let c = state.get_client(client_id);
-                        let lat = c.as_ref().map(|c| c.latency_ms).unwrap_or(0);
-                        let obs = c.as_ref().map(|c| c.observability_enabled).unwrap_or(false);
-                        let (eq, en) = state.get_stream_eq(&stream_id).unwrap_or_default();
-                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, buffer.ms(), volume, muted, lat, eq, en, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
+                        if let Err(error) = push_settings(&ctrl_tx, current_settings(&state, client_id, &stream_id, &buffer, &cfg, &effective_mode, server_udp_port)) {
                             break Err(error);
                         }
-                        debug!(%peer, volume, muted, "Volume settings pushed to client");
+                        debug!(%peer, "Volume or latency pushed to client");
                     }
 
-                    Ok(Event::LatencyChanged { client_id: cid, latency_ms })
-                        if cid == client_id =>
+                    // Also emitted for the client's own reports, which change nothing here.
+                    Ok(Event::ClientDspChanged { client_id: cid, dsp })
+                        if cid == client_id && dsp.config().map(|c| c.revision) != dsp_revision =>
                     {
-                        let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
-                        let obs = state.get_client(client_id).map(|c| c.observability_enabled).unwrap_or(false);
-                        let (eq, en) = state.get_stream_eq(&stream_id).unwrap_or_default();
-                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, buffer.ms(), vol, muted, latency_ms, eq, en, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
+                        dsp_revision = dsp.config().map(|c| c.revision);
+                        if let Err(error) = push_settings(&ctrl_tx, current_settings(&state, client_id, &stream_id, &buffer, &cfg, &effective_mode, server_udp_port)) {
                             break Err(error);
                         }
-                        debug!(%peer, latency_ms, "Latency settings pushed to client");
+                        debug!(%peer, ?dsp_revision, "Speaker processing pushed to client");
+                    }
+
+                    Ok(Event::StreamStatus { stream_id: sid, status: StreamStatus::Idle, .. })
+                        if sid == stream_id && state.duck_stream_base(&sid).is_none() =>
+                    {
+                        buffer.settle();
                     }
 
                     Ok(Event::ClientObservabilityChanged { client_id: cid, enabled })
@@ -905,14 +887,10 @@ async fn session_loop(
                         debug!(%peer, enabled, "Observability updated server-side");
                     }
 
-                    Ok(Event::StreamEqChanged { stream_id: sid, eq_bands, enabled })
-                        if sid == stream_id =>
+                    Ok(Event::StreamEqChanged { stream_id: sid, .. })
+                        if sid == stream_id || state.duck_stream_base(&stream_id).as_deref() == Some(sid.as_str()) =>
                     {
-                        let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
-                        let c = state.get_client(client_id);
-                        let lat = c.as_ref().map(|c| c.latency_ms).unwrap_or(0);
-                        let obs = c.as_ref().map(|c| c.observability_enabled).unwrap_or(false);
-                        if let Err(error) = send_server_settings_via_channel(&ctrl_tx, buffer.ms(), vol, muted, lat, eq_bands, enabled, obs, effective_mode.to_string(), server_udp_port, cfg.server.audio.output_prefill_ms) {
+                        if let Err(error) = push_settings(&ctrl_tx, current_settings(&state, client_id, &stream_id, &buffer, &cfg, &effective_mode, server_udp_port)) {
                             break Err(error);
                         }
                         debug!(%peer, stream_id, "Stream EQ settings pushed to client");
@@ -945,12 +923,10 @@ async fn session_loop(
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!(%peer, dropped = n, "Event bus lagged");
                         // Events may have been missed: resynchronise the stream.
-                        if let Some(sid) = state.client_stream_id(client_id) {
-                            if sid != stream_id {
-                                if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                        // Also repeats the settings, whatever was missed.
+                        dsp_revision = state.get_client(client_id).and_then(|c| c.dsp.config()).map(|c| c.revision);
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
                             break Err(error);
-                        }
-                            }
                         }
                     }
                     _ => {}
@@ -1032,27 +1008,17 @@ fn media_switch(
     }
     buffer.follow(bc.as_ref().map(|b| b.buffer.clone()));
 
-    let (vol, muted) = state.effective_volume(client_id).unwrap_or((100, false));
-    let c = state.get_client(client_id);
-    let lat = c.as_ref().map(|c| c.latency_ms).unwrap_or(0);
-    let obs = c.as_ref().map(|c| c.observability_enabled).unwrap_or(false);
-    // A ducked stream keeps the EQ of the music it is mixed from.
-    let eq_stream = state
-        .duck_stream_base(stream_id)
-        .unwrap_or_else(|| stream_id.clone());
-    let (eq, en) = state.get_stream_eq(&eq_stream).unwrap_or_default();
-    send_server_settings_via_channel(
+    push_settings(
         ctrl_tx,
-        buffer.ms(),
-        vol,
-        muted,
-        lat,
-        eq,
-        en,
-        obs,
-        effective_mode.to_string(),
-        server_udp_port,
-        cfg.server.audio.output_prefill_ms,
+        current_settings(
+            state,
+            client_id,
+            stream_id,
+            buffer,
+            cfg,
+            effective_mode,
+            server_udp_port,
+        ),
     )
 }
 
@@ -1111,32 +1077,41 @@ async fn recv_audio(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn send_server_settings_via_channel(
-    ctrl_tx: &mpsc::Sender<Vec<u8>>,
-    buffer_ms: u32,
-    volume: u8,
-    muted: bool,
-    latency_ms: i32,
-    eq_bands: Vec<sonium_protocol::messages::EqBand>,
-    eq_enabled: bool,
-    observability_enabled: bool,
-    transport_mode: String,
+/// Everything a client has to know about how to play what it gets, as the state is now.
+fn current_settings(
+    state: &ServerState,
+    client_id: &str,
+    stream_id: &str,
+    buffer: &SessionBuffer,
+    cfg: &ServerConfig,
+    transport: &TransportMode,
     server_udp_port: u16,
-    output_prefill_ms: u32,
-) -> anyhow::Result<()> {
-    let settings = ServerSettings {
-        buffer_ms: buffer_ms as i32,
-        output_prefill_ms,
-        latency: latency_ms,
+) -> ServerSettings {
+    // A temporary announcement volume wins until the media ends.
+    let (volume, muted) = state.effective_volume(client_id).unwrap_or((100, false));
+    let client = state.get_client(client_id);
+    // A ducked stream keeps the EQ of the music it is mixed from.
+    let eq_stream = state
+        .duck_stream_base(stream_id)
+        .unwrap_or_else(|| stream_id.to_owned());
+    let (eq_bands, eq_enabled) = state.get_stream_eq(&eq_stream).unwrap_or_default();
+    ServerSettings {
+        buffer_ms: buffer.ms() as i32,
+        output_prefill_ms: cfg.server.audio.output_prefill_ms,
+        latency: client.as_ref().map_or(0, |c| c.latency_ms),
         volume,
         muted,
         eq_bands,
         eq_enabled,
-        observability_enabled,
-        transport_mode,
+        observability_enabled: client.as_ref().is_some_and(|c| c.observability_enabled),
+        transport_mode: transport.to_string(),
         server_udp_port,
-    };
+        dsp: client.and_then(|c| c.dsp.config()),
+        dsp_reserve_ms: buffer.reserve_ms(),
+    }
+}
+
+fn push_settings(ctrl_tx: &mpsc::Sender<Vec<u8>>, settings: ServerSettings) -> anyhow::Result<()> {
     let mut hdr = MessageHeader::new(MessageType::ServerSettings, 0);
     hdr.id = next_id();
     queue_control_frame(
@@ -1219,6 +1194,12 @@ async fn handle_client_msg(
                 // Always store the latest health snapshot so the sync page and
                 // group-sync calculations have up-to-date data.
                 ctx.state.set_client_health(ctx.client_id, health);
+            }
+        }
+        MessageType::DspReport => {
+            let report = DspReport::decode(payload)?;
+            if ctx.state.report_client_dsp(ctx.client_id, &report) {
+                ctx.buffer.set_processing_latency(report.latency_us);
             }
         }
         MessageType::AnnouncementControl => {
@@ -2000,6 +1981,111 @@ mod tests {
 
     /// The buffer decides when audio is played, so rooms on one stream only
     /// stay in sync if automatic tuning moves all of them together.
+    /// One client processes its audio; every client of the stream gets the time it needs for it.
+    #[tokio::test]
+    async fn speaker_processing_is_configured_reported_and_compensated_for_everybody() {
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let registry = crate::broadcaster::new_registry();
+        crate::broadcaster::register(
+            &registry,
+            Arc::new(crate::broadcaster::Broadcaster::new("default", 200)),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        async fn next(client: &mut TcpStream) -> ServerSettings {
+            match timeout(Duration::from_secs(2), read_message(client)).await {
+                Ok(Ok(Message::ServerSettings(settings))) => settings,
+                other => panic!("expected settings, got {other:?}"),
+            }
+        }
+        let join = |id: &'static str, dsp_version: u32| {
+            let (state, registry) = (state.clone(), registry.clone());
+            let listener = &listener;
+            async move {
+                let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (server_stream, peer) = listener.accept().await.unwrap();
+                tokio::spawn(handle(
+                    server_stream,
+                    peer,
+                    registry,
+                    ServerConfig::default(),
+                    state,
+                    None,
+                    crate::nack_router::NackRouter::new(),
+                    ClientSessionPermit::try_acquire(Arc::new(Semaphore::new(1))).unwrap(),
+                ));
+                let mut hello = sonium_protocol::messages::Hello::new(id, id);
+                hello.dsp_version = dsp_version;
+                client
+                    .write_all(&Message::Hello(hello).encode())
+                    .await
+                    .unwrap();
+                client
+            }
+        };
+        let mut old = join("old-client", 0).await;
+        let first = next(&mut old).await;
+        assert_eq!((first.buffer_ms, first.dsp), (200, None));
+        let mut new = join("new-client", 1).await;
+        let first = next(&mut new).await;
+        assert!(!first.dsp.unwrap().enabled);
+
+        let mut wanted = sonium_protocol::messages::DspSettings::default();
+        wanted.speaker.channels[0].trim_db = -3.0;
+        state.set_client_dsp("new-client", true, wanted.clone());
+        let config = next(&mut new).await.dsp.unwrap();
+        assert_eq!((config.enabled, config.settings), (true, Some(wanted)));
+
+        let report = |revision, latency_us| {
+            Message::DspReport(DspReport {
+                revision,
+                active: latency_us > 0,
+                latency_us,
+                sample_rate: 48_000,
+                error: None,
+            })
+            .encode()
+        };
+        // An answer to older settings says nothing about these.
+        new.write_all(&report(config.revision - 1, 90_000))
+            .await
+            .unwrap();
+        new.write_all(&report(config.revision, 5_146))
+            .await
+            .unwrap();
+        for client in [&mut old, &mut new] {
+            let settings = next(client).await;
+            assert_eq!((settings.buffer_ms, settings.dsp_reserve_ms), (206, 6));
+        }
+
+        // Switched off while music plays: nobody may hear the buffer move.
+        state.set_client_dsp("new-client", false, Default::default());
+        let config = next(&mut new).await.dsp.unwrap();
+        new.write_all(&report(config.revision, 0)).await.unwrap();
+        state.set_volume("old-client", 50, false);
+        assert_eq!(next(&mut old).await.buffer_ms, 206);
+        for _ in 0..100 {
+            if state
+                .get_client("new-client")
+                .unwrap()
+                .dsp
+                .report
+                .is_some_and(|r| !r.active)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        state.set_stream_status("default", sonium_control::state::StreamStatus::Idle);
+        assert_eq!(next(&mut old).await.buffer_ms, 200);
+    }
+
     #[tokio::test]
     async fn auto_buffer_moves_every_client_of_the_stream_together() {
         let state = Arc::new(ServerState::new(

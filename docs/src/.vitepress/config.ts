@@ -37,6 +37,7 @@ export default defineConfig({
           { text: 'Overview', link: '/architecture/overview' },
           { text: 'Workspace Layout', link: '/architecture/workspace' },
           { text: 'Clock Sync', link: '/architecture/sync' },
+          { text: 'Speaker Processing', link: '/architecture/dsp' },
           { text: 'Audio Pipeline', link: '/architecture/pipeline' },
           { text: 'Transport Migration', link: '/architecture/transport-migration-plan' },
           { text: 'TCP Baseline Profiles', link: '/architecture/tcp-baseline-profiles' },

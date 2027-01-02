@@ -208,6 +208,10 @@ const HARD_SYNC_US: i64 = 10_000;
 const HARD_SYNC_CALLBACKS: u8 = 3;
 /// Silence inserted at a jump; long enough for the 2 ms fade-out.
 const HARD_SYNC_GAP_US: i64 = 2_000;
+/// Chunks that do not follow each other this closely were rescheduled: another
+/// latency, buffer or speaker processing.  Rounding and the drift of a source
+/// stay far below.
+const RESCHEDULED_US: i64 = 250;
 
 struct PlaybackTimeline {
     buffer: SyncBuffer,
@@ -215,6 +219,8 @@ struct PlaybackTimeline {
     fmt: SampleFormat,
     /// The last frame written was audio, not silence.
     continuous: bool,
+    /// When the last chunk taken from the buffer ends.
+    chunk_end_us: i64,
     late_callbacks: u8,
     /// Adaptive resampler for f32 output; initialised lazily on first f32 callback.
     resampler: Option<AdaptiveResampler>,
@@ -227,6 +233,7 @@ impl PlaybackTimeline {
             current: None,
             fmt,
             continuous: false,
+            chunk_end_us: 0,
             late_callbacks: 0,
             resampler: None,
         }
@@ -235,10 +242,23 @@ impl PlaybackTimeline {
     /// Take the chunk to play at `frame_server_us`.
     ///
     /// While audio is playing, the next chunk may start slightly early: the
-    /// frame-level correction absorbs the difference without a gap.
+    /// frame-level correction absorbs the difference without a gap.  That
+    /// correction stops at 2 ms, which is fine for the jitter of DAC timestamps
+    /// but not for a schedule that moved: then the chunk starts exactly on time.
     fn next_chunk(&mut self, frame_server_us: i64) -> Option<PcmChunk> {
-        let early_us = if self.continuous { HARD_SYNC_US } else { 0 };
-        self.buffer.pop_due_within(frame_server_us, early_us)
+        let due_us = self.buffer.next_playout_us()?;
+        let rescheduled = self.continuous && (due_us - self.chunk_end_us).abs() > RESCHEDULED_US;
+        let early_us = if self.continuous && !rescheduled {
+            HARD_SYNC_US
+        } else {
+            0
+        };
+        if rescheduled {
+            self.buffer.skip_to(None, frame_server_us);
+        }
+        let chunk = self.buffer.pop_due_within(frame_server_us, early_us)?;
+        self.chunk_end_us = chunk.current_playout_us() + chunk.remaining_us();
+        Some(chunk)
     }
 
     /// Jump forward when playback is too far behind the server timeline.
@@ -1640,6 +1660,8 @@ mod drift_simulation {
         buffer_ms: i32,
         /// (callback, µs): the client falls this far behind at that callback.
         jump: Option<(usize, i64)>,
+        /// (chunk, µs): from this chunk on everything is scheduled this much later.
+        shift: Option<(usize, i64)>,
         use_f32: bool,
     }
 
@@ -1650,6 +1672,7 @@ mod drift_simulation {
                 jitter_us: 0,
                 buffer_ms: 200,
                 jump: None,
+                shift: None,
                 use_f32: true,
             }
         }
@@ -1685,8 +1708,12 @@ mod drift_simulation {
                     let pcm = (0..FRAMES)
                         .flat_map(|f| [signal(next * FRAMES + f); 2])
                         .collect();
-                    t.buffer
-                        .push(PcmChunk::new(next as i64 * 10_000, pcm, fmt), dac);
+                    let shift_us = match self.shift {
+                        Some((at, us)) if next >= at => us,
+                        _ => 0,
+                    };
+                    let playout_us = next as i64 * 10_000 + shift_us;
+                    t.buffer.push(PcmChunk::new(playout_us, pcm, fmt), dac);
                     next += 1;
                 }
                 seed = seed
@@ -1782,6 +1809,33 @@ mod drift_simulation {
                 "f32={use_f32}: still {after:?} us off 100 ms after the jump"
             );
             assert!(dropouts(&result.out) <= 1, "one faded cut at most");
+        }
+    }
+
+    /// The latency of a client, the buffer of the stream or speaker processing changed by a few
+    /// milliseconds. Whoever keeps a part of that difference is out of sync for good.
+    #[test]
+    fn a_small_change_of_the_schedule_is_followed_exactly() {
+        let signal = |f: usize| (f * 7 % 20_000) as i16 + 1;
+        for use_f32 in [true, false] {
+            for shift_ms in [-8, -5, -1, 1, 6, 9, 15] {
+                let sim = Sim {
+                    shift: Some((100, shift_ms * 1_000)),
+                    use_f32,
+                    ..Sim::default()
+                };
+                let result = sim.run(3, signal);
+                let frame = 2 * RATE as usize;
+                let at = (frame as i64 - shift_ms * 48) as usize;
+                let heard = (result.out[frame] * 32_768.0).round() as i16;
+                assert_eq!(heard, signal(at), "f32={use_f32} {shift_ms} ms");
+                // Everything before the change is still heard, except what there is no time for.
+                let gap = result.out[RATE as usize / 5..]
+                    .iter()
+                    .filter(|x| **x == 0.0)
+                    .count() as i64;
+                assert!(gap <= shift_ms.max(0) * 48, "{gap} frames of silence");
+            }
         }
     }
 

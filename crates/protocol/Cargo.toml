@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+sonium-dsp     = { path = "../dsp" }
 sonium-common = { path = "../common" }
 serde         = { workspace = true }
 serde_json    = { workspace = true }

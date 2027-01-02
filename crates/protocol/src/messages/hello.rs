@@ -50,6 +50,9 @@ pub struct Hello {
     /// `0` means the client does not support UDP media (TCP only).
     #[serde(rename = "UdpPort", default)]
     pub udp_port: u16,
+    /// Version of the speaker processing the client supports, `0` for none.
+    #[serde(rename = "DspVersion", default)]
+    pub dsp_version: u32,
 }
 
 impl Hello {
@@ -66,6 +69,7 @@ impl Hello {
             id: id.into(),
             protocol_version: 2,
             udp_port: 0,
+            dsp_version: 0,
         }
     }
 
@@ -104,6 +108,7 @@ mod tests {
             id: "unique-id-123".into(),
             protocol_version: 2,
             udp_port: 0,
+            dsp_version: 0,
         }
     }
 

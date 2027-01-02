@@ -1,7 +1,7 @@
 //! Per-client biquad peaking-EQ DSP.
 //!
 //! Implements second-order IIR peaking EQ filters using the Audio EQ Cookbook
-//! coefficients by Robert Bristow-Johnson.  Processes interleaved i16 PCM in-place.
+//! coefficients by Robert Bristow-Johnson.  Processes interleaved PCM in-place.
 
 use sonium_protocol::messages::EqBand;
 
@@ -180,21 +180,21 @@ impl EqProcessor {
         }
     }
 
-    /// Apply all EQ bands to interleaved i16 PCM in-place.
+    /// Apply all EQ bands to interleaved PCM in-place.
     ///
     /// `samples` must be interleaved: `[L0, R0, L1, R1, …]`
-    pub fn apply(&mut self, samples: &mut [i16]) {
+    pub fn apply(&mut self, samples: &mut [f32]) {
         if self.bands.is_empty() {
             return;
         }
 
         for (i, s) in samples.iter_mut().enumerate() {
             let ch = i % self.n_channels;
-            let mut x = *s as f32;
+            let mut x = *s;
             for band in &mut self.bands {
                 x = band.process(ch, x);
             }
-            *s = x.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            *s = x;
         }
     }
 }
@@ -230,7 +230,7 @@ impl SmoothedEqProcessor {
         self.remaining_samples = self.total_samples;
     }
 
-    pub fn apply(&mut self, samples: &mut [i16]) {
+    pub fn apply(&mut self, samples: &mut [f32]) {
         if self.pending.is_none() {
             if let Some(eq) = self.current.as_mut() {
                 eq.apply(samples);
@@ -253,8 +253,7 @@ impl SmoothedEqProcessor {
             }
             let progressed = self.total_samples - self.remaining_samples;
             let mix = progressed as f32 / self.total_samples.max(1) as f32;
-            let y = (*old as f32 * (1.0 - mix)) + (*next as f32 * mix);
-            *old = y.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            *old = (*old * (1.0 - mix)) + (*next * mix);
             self.remaining_samples -= 1;
         }
 

@@ -19,6 +19,7 @@ pub mod auth;
 pub mod auth_api;
 pub mod config_api;
 pub mod discovery;
+pub mod dsp;
 pub mod media;
 pub mod metadata;
 pub mod persistence;

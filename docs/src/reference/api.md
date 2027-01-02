@@ -106,7 +106,12 @@ Returns all known clients (connected and disconnected).
     "group_id":         "default",
     "status":           "connected",
     "connected_at":     "2024-11-01T12:00:00Z",
-    "protocol_version": 2
+    "protocol_version": 2,
+    "dsp": {
+      "supported": true,
+      "enabled":   true,
+      "report":    { "revision": 3, "active": true, "latency_us": 5146, "sample_rate": 48000 }
+    }
   }
 ]
 ```
@@ -140,6 +145,32 @@ Move a client to a different group.
 ```
 
 Returns `204 No Content`.
+
+#### `GET /api/clients/{id}/dsp`
+
+The [speaker processing](../architecture/dsp.md) of a client: the same object as
+in the list, plus the complete `settings`.
+
+#### `PUT /api/clients/{id}/dsp`
+
+Replace it. Settings that are left out get their default value. Returns the
+result like `GET`, or `400` with the name of a setting that is out of range.
+
+```json
+{
+  "enabled": true,
+  "settings": {
+    "eq": { "bands": [
+      { "enabled": true, "kind": "bell", "freq": 63, "gain_db": -5, "q": 4 }
+    ] },
+    "speaker": { "crossover": { "high_pass": { "enabled": true, "freq": 80, "slope_db_per_oct": 24 } } }
+  }
+}
+```
+
+Band kinds: `bell`, `low_shelf`, `high_shelf`, `notch`, `low_pass`, `high_pass`
+and `all_pass`. `supported` is `false` for clients older than this feature; the
+settings are kept until an updated one connects.
 
 ---
 
@@ -205,6 +236,7 @@ Events are newline-delimited JSON objects with a `type` discriminant:
 { "type": "client_disconnected", "client_id": "living-room-pi-1" }
 { "type": "volume_changed",      "client_id": "living-room-pi-1", "volume": 80, "muted": false }
 { "type": "latency_changed",     "client_id": "living-room-pi-1", "latency_ms": 50 }
+{ "type": "client_dsp_changed",  "client_id": "living-room-pi-1", "dsp": { "supported": true, "enabled": true, "report": null } }
 { "type": "client_group_changed","client_id": "living-room-pi-1", "group_id": "kitchen" }
 ```
 

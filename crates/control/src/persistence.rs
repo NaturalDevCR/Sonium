@@ -37,6 +37,13 @@ pub struct PersistedClient {
     pub latency_ms: i32,
     #[serde(default)]
     pub observability_enabled: bool,
+    /// Speaker processing, unless it was never used.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::dsp::lenient"
+    )]
+    pub dsp: Option<crate::dsp::PersistedDsp>,
     pub group_id: String,
     pub last_seen: DateTime<Utc>,
 }

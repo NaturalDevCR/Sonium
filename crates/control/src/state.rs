@@ -95,6 +95,9 @@ pub struct ClientInfo {
     /// Playback this client plays instead of its group's stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playback_id: Option<String>,
+    /// Speaker processing.
+    #[serde(default)]
+    pub dsp: crate::dsp::ClientDsp,
 }
 
 impl ClientInfo {
@@ -378,6 +381,7 @@ impl ServerState {
                                 health: None,
                                 last_clock_offset_ms: None,
                                 playback_id: None,
+                                dsp: crate::dsp::ClientDsp::restore(c.dsp.as_ref()),
                             },
                         )
                     })
@@ -502,6 +506,7 @@ impl ServerState {
                 muted: c.muted,
                 latency_ms: c.latency_ms,
                 observability_enabled: c.observability_enabled,
+                dsp: c.dsp.to_persisted(),
                 group_id: c.group_id.clone(),
                 last_seen: Utc::now(),
             })
@@ -607,6 +612,12 @@ impl ServerState {
             // Once an entry is evicted or explicitly deleted, its old snapshot
             // must not remain as a second restoration source.
             let playback_id = existing.as_ref().and_then(|c| c.playback_id.clone());
+            // Whether it can process audio is up to the program that connects now.
+            let dsp = crate::dsp::ClientDsp {
+                supported: false,
+                report: None,
+                ..existing.as_ref().map(|c| c.dsp.clone()).unwrap_or_default()
+            };
             let (volume, muted, latency_ms, group_id, display_name, observability_enabled) =
                 if let Some(client) = existing {
                     (
@@ -642,6 +653,7 @@ impl ServerState {
                 health: None,
                 last_clock_offset_ms: None,
                 playback_id,
+                dsp,
             };
             clients.insert(id.clone(), info.clone());
             (info, evicted)
@@ -721,6 +733,7 @@ impl ServerState {
             }
             client.status = ClientStatus::Disconnected;
             client.connected_at = Utc::now();
+            client.dsp.report = None;
             true
         };
         if disconnected {
@@ -793,6 +806,65 @@ impl ServerState {
         } else {
             false
         }
+    }
+
+    fn change_client_dsp(
+        &self,
+        client_id: &str,
+        change: impl FnOnce(&mut crate::dsp::ClientDsp),
+    ) -> Option<crate::dsp::ClientDsp> {
+        let mut clients = self.clients.write();
+        let client = clients.get_mut(client_id)?;
+        let before = client.dsp.clone();
+        change(&mut client.dsp);
+        let dsp = client.dsp.clone();
+        if dsp != before {
+            self.events.emit(crate::ws::Event::ClientDspChanged {
+                client_id: client_id.into(),
+                dsp: dsp.clone(),
+            });
+        }
+        Some(dsp)
+    }
+
+    /// Change the speaker processing of a client. Returns `None` for an unknown client.
+    ///
+    /// The settings must have passed `DspSettings::validate`.
+    pub fn set_client_dsp(
+        &self,
+        client_id: &str,
+        enabled: bool,
+        settings: sonium_protocol::messages::DspSettings,
+    ) -> Option<crate::dsp::ClientDsp> {
+        let dsp = self.change_client_dsp(client_id, |dsp| {
+            dsp.enabled = enabled;
+            dsp.settings = Arc::new(settings);
+            dsp.revision += 1;
+        })?;
+        self.persist();
+        Some(dsp)
+    }
+
+    /// The client that just connected announced which processing it supports.
+    pub fn set_client_dsp_version(&self, client_id: &str, version: u32) {
+        self.change_client_dsp(client_id, |dsp| dsp.supported = version > 0);
+    }
+
+    /// The client reported what its processing does to the timing. Returns `false` if that is
+    /// about settings that have changed since; another report follows then.
+    pub fn report_client_dsp(
+        &self,
+        client_id: &str,
+        report: &sonium_protocol::messages::DspReport,
+    ) -> bool {
+        let mut current = false;
+        self.change_client_dsp(client_id, |dsp| {
+            current = dsp.revision == report.revision;
+            if current {
+                dsp.report = Some(report.clone());
+            }
+        });
+        current
     }
 
     /// Enable or disable diagnostic health reporting for a client.
@@ -2330,6 +2402,7 @@ mod tests {
             muted: false,
             latency_ms: 0,
             observability_enabled: false,
+            dsp: None,
             group_id: "default".into(),
             last_seen: Utc::now(),
         }];
@@ -2514,6 +2587,51 @@ mod tests {
     }
 
     #[test]
+    fn speaker_processing_survives_a_restart_and_reports_do_not() {
+        use sonium_protocol::messages::{DspReport, DspSettings};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PersistenceStore::new(dir.path()));
+        let new = |clients| {
+            ServerState::new(
+                Arc::new(EventBus::new()),
+                Some(store.clone()),
+                clients,
+                vec![],
+            )
+        };
+        let s = new(vec![]);
+        connect(&s, "pi-1");
+        s.set_client_dsp_version("pi-1", 1);
+        let mut settings = DspSettings::default();
+        settings.speaker.channels[0].delay_ms = 3.0;
+        let revision = s
+            .set_client_dsp("pi-1", true, settings.clone())
+            .unwrap()
+            .revision;
+        let mut report = DspReport {
+            revision: revision + 1,
+            active: true,
+            latency_us: 5_146,
+            sample_rate: 48_000,
+            error: None,
+        };
+        assert!(!s.report_client_dsp("pi-1", &report), "other settings");
+        assert_eq!(s.get_client("pi-1").unwrap().dsp.latency_us(), 0);
+        report.revision = revision;
+        assert!(s.report_client_dsp("pi-1", &report));
+        assert_eq!(s.get_client("pi-1").unwrap().dsp.latency_us(), 5_146);
+
+        let generation = s.get_client("pi-1").unwrap().session_generation;
+        s.client_disconnected_generation("pi-1", generation);
+        assert_eq!(s.get_client("pi-1").unwrap().dsp.report, None);
+
+        let restarted = new(store.load().1);
+        let dsp = restarted.get_client("pi-1").unwrap().dsp;
+        assert!(dsp.enabled && !dsp.supported && dsp.report.is_none());
+        assert_eq!(*dsp.settings, settings);
+    }
+
+    #[test]
     fn client_restored_from_persisted_state() {
         let saved_clients = vec![PersistedClient {
             id: "pi-1".into(),
@@ -2523,6 +2641,7 @@ mod tests {
             muted: true,
             latency_ms: 50,
             observability_enabled: false,
+            dsp: None,
             group_id: "default".into(),
             last_seen: Utc::now(),
         }];
@@ -2550,6 +2669,7 @@ mod tests {
             muted: true,
             latency_ms: 50,
             observability_enabled: true,
+            dsp: None,
             group_id: "default".into(),
             last_seen: Utc::now(),
         };
