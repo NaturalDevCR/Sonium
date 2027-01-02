@@ -15,7 +15,7 @@ compressor and the automatic level do.
 
 | Stage | Setting |
 |---|---|
-| High-pass | `high_pass`: 24 dB/octave, 15–120 Hz |
+| High-pass | `high_pass`: 24 dB/octave, 10–500 Hz |
 | Automatic level | `agc` |
 | Equalizer | `eq`: up to 20 bands; bells and shelves can react to the level (`dynamic`) |
 | Compressor | `multiband`: four bands |
@@ -29,6 +29,17 @@ keep working, so a tweeter never gets the bass back.
 
 The processors come from [RustyCast](https://github.com/NaturalDevCR/rustycast)
 (MIT) and live in `crates/dsp`.
+
+## In the web UI
+
+Every speaker has a page for its sound, with the curve of the equalizer over the
+live spectrum and a meter for every stage. Changes apply while you make them,
+and are heard after the buffer.
+
+- **Presets** hold everything except the loudspeaker stage. Five are built in.
+- **Import** reads the filters of Room EQ Wizard ("Filter Settings as text") and
+  Equalizer APO: peaks, shelves, passes, notches and all-passes, and the preamp.
+- **Copy to speakers** keeps the loudspeaker stage of each of them.
 
 ## Staying in sync
 

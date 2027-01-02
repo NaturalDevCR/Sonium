@@ -22,9 +22,9 @@ adventurous home-lab experiments.
   when a child process closes; file/FIFO reopening with bounded backoff and
   explicit `recovering` versus terminal `error` status.
 - Groups, per-client volume/mute/latency, EQ, and live stream switching.
-- Vue web UI with control view, admin dashboard, stream editor, raw config
-  editor, users, dependency checks, logs, sync monitor, transport controls, and
-  restart prompts.
+- Svelte web UI in English and Spanish with zones, routing matrix, speaker sound
+  editor with live spectra, source editor, raw config editor, users, dependency
+  checks, logs, sync monitor, latency profiles, and restart prompts.
 - Authentication with Argon2 users, durable session-versioned JWT sessions,
   atomic owner-only account storage, and admin/operator/viewer roles.
 - Fail-closed strict configuration: unknown keys and invalid semantic values

@@ -33,11 +33,13 @@ music source -> sonium-server -> LAN -> sonium-client -> speaker
   Assistant `tts.speak` / `play_media` with `announce`): plays once on the
   target speakers or zones in sync, either ducking the music underneath
   (default) or replacing it, then resumes the previous source.
-- **Built-in web UI** with control view, admin dashboard, and **real-time sync
-  monitor**, refreshed responsive styling, and role-aware routes.
+- **Built-in web UI** in English and Spanish, for desktop and phone: zones,
+  routing matrix, speaker sound with **live spectra**, sources and a **real-time
+  sync monitor**.
 - **Users, roles, JWT auth**, first-run/admin setup, and role-aware UI.
 - **Speaker processing per client**: parametric and dynamic EQ, compressor,
   crossovers, channel routing and a limiter, with its latency compensated.
+  Presets, and import from Room EQ Wizard and Equalizer APO.
 - **Groups, per-client volume/mute/latency, group mute, EQ**, and live stream
   switching.
 - **Multiple configured streams**, including FIFO/files, TCP, `pipe://` external

@@ -1,112 +1,72 @@
 # Web UI
 
 Sonium ships a built-in web UI served directly from the control port (`1711`).
-No separate process, no separate install. The root view is the day-to-day
-control surface; `/admin` is the administrator dashboard.
+No separate process, no separate install.
 
 ## Technology stack
 
-| Layer | Choice | Reason |
-|---|---|---|
-| Framework | Vue 3 (Composition API) | Lightweight, reactive, no build-time SSR needed |
-| State | Pinia | Official Vue state library; simpler than Vuex |
-| Build | Vite 5 | Fast HMR in dev; single-bundle output for embedding |
-| Types | TypeScript | Shared type definitions with `lib/api.ts` |
-| Serving | Rust (`rust-embed`) | SPA assets baked into the binary; zero runtime dependencies |
+| Layer | Choice |
+|---|---|
+| Framework | Svelte 5 with runes, no router or store library |
+| Build | Vite, output embedded into the server with `rust-embed` |
+| Styles | Tailwind CSS 4; colors are variables in `app.css`, for the light and the dark theme |
+| Editor | CodeMirror for `sonium.toml`, loaded only on that page |
+| Tests | Vitest for the logic, `svelte-check` for types |
+
+The design and the audio components (equalizer graph, spectra, meters) come from
+[RustyCast](https://github.com/NaturalDevCR/rustycast) (MIT).
 
 ## Project layout
 
 ```
-web/
-  index.html          Entry HTML
-  vite.config.ts      Vite + proxy config (dev → localhost:1711)
-  tsconfig.json
-  src/
-    main.ts           Mount Vue app, bootstrap store
-    App.vue           Root router shell
-    lib/
-      api.ts          REST client + WebSocket + TypeScript types
-    stores/
-      server.ts       Pinia store — mirrors ServerState from the Rust backend
-    components/
-      StreamBadge.vue     Colored status pill
-    views/
-      HomeView.vue        Main control surface
-      MatrixView.vue      Group/client matrix
-      SyncMonitorView.vue Sync health and group timing
-      AdminView.vue       Admin shell
-      admin/              Dashboard, streams, groups, clients, health, system, config, users
+web/src/
+  App.svelte          Login, first password or the application
+  app.css             Theme and shared classes
+  lib/
+    api.ts            REST client and the types of the server
+    live.svelte.ts    WebSocket connection, state and levels
+    model.ts          How events change the state
+    eq.ts             Frequency responses, as in the client
+    rew.ts            Import from Room EQ Wizard and Equalizer APO
+    source.ts         Forms for sources and the addresses they make
+    config.ts         Changes sonium.toml and keeps its comments
+    texts.ts          Every text, in English and Spanish
+  ui/                 Components
+  pages/              One file per page
 ```
 
-## State architecture
+## Pages
 
-The Pinia store (`useServerStore`) is the single source of truth for all
-server-side state in the browser:
+| Address | For | Content |
+|---|---|---|
+| `/` | everybody | Zones: what plays, source, volumes, speakers |
+| `/speakers`, `/speakers/{id}` | everybody, changes from operator | Names, latency correction, and the [sound](./dsp.md) of each speaker |
+| `/matrix` | operator | Zones and sources in one table |
+| `/sources` | operator, changes from admin | Sources and their equalizer |
+| `/sync` | operator | How exactly the speakers play together |
+| `/settings/…` | admin | System, latency, users, configuration file, log |
 
-```
-REST bootstrap (loadAll)
-       │
-       ▼
-┌──────────────────────┐
-│  useServerStore      │   clients[], groups[], streams[], uptime
-│  (Pinia)             │   connectedClients (computed)
-└──────────────────────┘   clientsById, streamsById (computed)
-       ▲
-       │ applyEvent(event)
-       │
-WebSocket (/api/events)
-```
+## Live state
 
-On startup `main.ts` calls `loadAll()` (REST snapshot) then
-`startLiveUpdates()` (WS subscription).  Every mutation that happens on the
-server is pushed as a typed JSON event and applied in-place — the UI never
-polls.
+`live.svelte.ts` opens the WebSocket, loads the state over REST, and then applies
+the events that arrived in the meantime and all later ones. The server sends a
+heartbeat every five seconds; after twelve seconds of silence, or when the
+connection closes, the UI connects again and loads everything anew.
 
-Auto-reconnect: if the WebSocket closes, the store waits 3 seconds, re-fetches
-the full REST snapshot, and opens a new WebSocket connection.
+Changes to the sound of a speaker are sent while somebody makes them, one request
+at a time, and only the newest state counts. Changes during an interruption are
+sent when the connection returns.
 
-## Development workflow
+## Development
 
 ```bash
 cd web
-npm install
-npm run dev        # Vite dev server on :5173, proxies /api → :1711
+pnpm install
+pnpm dev           # proxies /api to a server on localhost:1711
+pnpm test          # logic
+pnpm check         # types
+pnpm build         # web/dist, which the server embeds when it is compiled
 ```
 
-The Vite proxy config (`vite.config.ts`) forwards all `/api` requests
-(including the WebSocket upgrade) to a running `sonium-server` on port `1711`.
-
-## Production build
-
-```bash
-cd web
-npm run build      # outputs to web/dist/
-```
-
-The Rust control server embeds the `web/dist/` directory at compile time using
-`rust-embed`. Any request that does not match `/api/*` is served as the SPA
-`index.html` (catch-all SPA routing).
-
-## Features
-
-- **Control view** — group cards, stream selector, client volume/mute controls,
-  group master volume, and role-aware controls.
-- **Admin dashboard** — live count of connected clients, groups, streams, and uptime.
-- **Streams tab** — source templates, URI builder, meta-stream chains, buffer and
-  `chunk_ms` controls, virtual AirPlay/Spotify helpers, plus a restart prompt
-  after saving config changes.
-- **Groups and clients tabs** — create/rename/delete groups, assign streams, move
-  clients between zones, and tune per-client settings.
-- **Health tab** — client health/observability, transport state, sync metrics,
-  and filterable server logs.
-- **Sync monitor** — GroupSync offset, group skew, playout error percentiles,
-  and drift/resample visibility for the current fleet.
-- **System tab** — OS/audio stack info, dependency checks, package actions,
-  time-window log viewer, and supervised restart request.
-- **Config tab** — raw TOML editor with validation and restart button.
-- **Users tab** — create/edit/delete users and roles.
-- **Dark responsive theme** — CSS custom properties, responsive admin routes, and
-  embedded assets served by the Rust binary.
-
-Admins land on `/admin` after login. Non-admin users land on the control view
-unless they were following a specific redirect.
+`SONIUM_URL=http://server:1711 pnpm dev` uses another server. Every text needs
+both languages; the type check fails without.

@@ -104,7 +104,7 @@ Procedure:
 
 1. Start the server with the common setup.
 2. Start one client on the same wired LAN.
-3. Enable client observability in the admin UI or API.
+3. Open **Synchronization** in the web UI to see the reports of the client.
 4. Capture metrics for 10 minutes.
 5. Repeat with two clients.
 

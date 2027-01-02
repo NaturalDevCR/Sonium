@@ -81,6 +81,28 @@ jobs:
         if: runner.os == 'Linux'
         run: bash tests/deployment/phase1_install_smoke.sh
 
+  web:
+    name: Web UI
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm check
+      - run: pnpm test
+      - run: pnpm build
+
   # ── Lightweight compile-only check on Windows ───────────────────────────
   windows-check:
     name: Build check (Windows)

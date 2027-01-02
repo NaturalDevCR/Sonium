@@ -1,15 +1,6 @@
-import { createApp }  from 'vue';
-import { createPinia } from 'pinia';
-import piniaPersistedstate from 'pinia-plugin-persistedstate';
-import { router }      from './router';
-import App             from './App.vue';
+import { mount } from 'svelte'
+import './app.css'
+import './lib/theme.svelte'
+import App from './App.svelte'
 
-import './assets/main.css';
-
-const pinia = createPinia();
-pinia.use(piniaPersistedstate);
-
-createApp(App)
-  .use(pinia)
-  .use(router)
-  .mount('#app');
+mount(App, { target: document.getElementById('app')! })

@@ -64,6 +64,7 @@ Offset  Bytes  Type    Field
 | 9 | `HealthReport` | C→S | fixed little-endian telemetry payload |
 | 10 | `GroupSync` | S→C | server/group timing target |
 | 12 | `DspReport` | C→S | JSON: state and latency of the speaker processing |
+| 13 | `DspMeters` | C→S | Levels and spectra of the speaker processing |
 
 > Type 6 is not used. Type 0 is the internal base discriminant and is not a
 > valid application message.
@@ -217,6 +218,20 @@ this message, whenever one of the values changes.
 settings are ignored. `error` says why an enabled configuration is not active.
 `ServerSettings.dsp_reserve_ms` is the part of `buffer_ms` the server added for
 it. See [Speaker Processing](../architecture/dsp.md).
+
+### `DspMeters` (type 13)
+
+Levels of the processing, about twelve times a second, but only while
+`ServerSettings.dsp_meters` is set. They share the connection with the audio, so
+the spectra take one byte per point.
+
+```text
+i64   playout_us   server time at which the audio is heard
+str   JSON         { "meters": { … }, "correlation": 0.9 }
+u16   points       per spectrum, 0 without spectra
+u8[]  8 × points   agc_input, input, eq_output, multiband_output, limiter_input,
+                   mid, side, output; level = -100 dB + value / 2
+```
 
 ---
 

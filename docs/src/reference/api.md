@@ -168,6 +168,21 @@ result like `GET`, or `400` with the name of a setting that is out of range.
 }
 ```
 
+#### `GET /api/dsp/presets`
+
+The presets: `[{ "id": "bar", "name": "Bar", "builtin": true, "settings": { … } }]`.
+They hold a sound, not what belongs to a loudspeaker: keep `speaker` and
+`bypass` of the client when you apply one.
+
+#### `POST /api/dsp/presets`
+
+Save `{ "name": "Evening", "settings": { … } }`. An own preset with the same
+name is replaced. Returns the preset.
+
+#### `DELETE /api/dsp/presets/{id}`
+
+Delete an own preset. Returns `204 No Content`.
+
 Band kinds: `bell`, `low_shelf`, `high_shelf`, `notch`, `low_pass`, `high_pass`
 and `all_pass`. `supported` is `false` for clients older than this feature; the
 settings are kept until an updated one connects.
@@ -247,6 +262,29 @@ Events are newline-delimited JSON objects with a `type` discriminant:
 { "type": "group_deleted",       "group_id": "kitchen" }
 { "type": "group_stream_changed","group_id": "kitchen", "stream_id": "spotify" }
 ```
+
+### Levels of the speaker processing
+
+A client measures only while somebody watches. To watch one, send a message over
+the same WebSocket; `null` stops it, and so does closing the connection:
+
+```json
+{ "type": "watch_dsp", "client_id": "living-room-pi-1" }
+```
+
+About twelve times a second, when the audio they describe is heard, there is
+then an event for this connection alone:
+
+```json
+{ "type": "dsp_meters", "client_id": "living-room-pi-1",
+  "meters": { "input_peak_db": -19.0, "output_peak_db": -14.4, "momentary_lufs": -21.6,
+              "short_term_lufs": -21.6, "agc_gain_db": 6.0, "eq_change_db": [0], "eq_level_db": [-38.2],
+              "band_reduction_db": [0, 0.3, 0.8, 1.5], "limiter_reduction_db": 0 },
+  "spectrum": { "input": [-62.5, …], "output": [-60.0, …], …, "correlation": 0.9 } }
+```
+
+Each spectrum has 121 points from 20 Hz to 20 kHz on a logarithmic scale.
+Without audio there are no events. Repeat the message after a new connection.
 
 ### Stream events
 
