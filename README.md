@@ -12,7 +12,7 @@ receives audio and a lightweight client on every playback device.
 
 [![CI](https://github.com/NaturalDevCR/Sonium/actions/workflows/ci.yml/badge.svg)](https://github.com/NaturalDevCR/Sonium/actions/workflows/ci.yml)
 [![Docs](https://github.com/NaturalDevCR/Sonium/actions/workflows/docs.yml/badge.svg)](https://naturaldevcr.github.io/Sonium/)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0.html)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
 ## How It Works
 
@@ -306,4 +306,4 @@ changes between releases.
 
 ## License
 
-GNU General Public License v3.0.
+[GNU General Public License v3.0](LICENSE).
