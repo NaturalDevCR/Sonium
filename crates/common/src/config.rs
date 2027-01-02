@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sonium_transport::{TransportConfig, TransportMode};
 
 use crate::SampleFormat;
+use std::collections::{HashMap, HashSet};
 
 /// Error returned when a protocol value is rejected before it can affect
 /// server state or metric labels.
@@ -418,6 +419,7 @@ impl ServerConfig {
             );
         }
 
+        validate_stream_ids(&self.streams)?;
         let mut largest_chunk_ms = self.server.audio.chunk_ms;
         for stream in &self.streams {
             let effective_chunk_ms = self.effective_chunk_ms(stream);
@@ -448,6 +450,37 @@ impl ServerConfig {
     pub fn effective_chunk_ms(&self, stream: &StreamSource) -> u32 {
         stream.chunk_ms.unwrap_or(self.server.audio.chunk_ms)
     }
+}
+
+/// Stream IDs must tell streams apart, and no meta stream may play itself.
+fn validate_stream_ids(streams: &[StreamSource]) -> anyhow::Result<()> {
+    let mut sources = HashMap::new();
+    for stream in streams {
+        if stream.id.trim().is_empty() {
+            anyhow::bail!("every stream needs a non-empty id");
+        }
+        if sources.insert(stream.id.as_str(), stream).is_some() {
+            anyhow::bail!("stream id `{}` is used more than once", stream.id);
+        }
+    }
+    for stream in streams {
+        let mut pending = vec![stream];
+        let mut visited = HashSet::new();
+        while let Some(next) = pending.pop() {
+            let Some(list) = next.source.strip_prefix("meta://") else {
+                continue;
+            };
+            for id in list.split('/') {
+                if id == stream.id {
+                    anyhow::bail!("meta stream `{}` includes itself as a source", stream.id);
+                }
+                if visited.insert(id) {
+                    pending.extend(sources.get(id));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_buffer_and_chunk(
@@ -738,6 +771,34 @@ mod tests {
             .expect("getting-started server TOML end")
             + server_start;
         DOCUMENT[server_start..server_end].to_owned()
+    }
+
+    #[test]
+    fn stream_ids_must_be_usable() {
+        let check = |streams: &[(&str, &str)]| {
+            ServerConfig {
+                streams: streams
+                    .iter()
+                    .map(|(id, source)| StreamSource {
+                        id: (*id).into(),
+                        source: (*source).into(),
+                        ..StreamSource::default()
+                    })
+                    .collect(),
+                ..ServerConfig::default()
+            }
+            .validate()
+            .map_err(|e| e.to_string())
+        };
+        // Two meta streams may share a source, and sources may be missing.
+        check(&[("a", "meta://b/c/gone"), ("b", "meta://c"), ("c", "/tmp/c")]).unwrap();
+        assert!(check(&[(" ", "/tmp/a")]).unwrap_err().contains("non-empty"));
+        let duplicate = check(&[("a", "/tmp/a"), ("a", "/tmp/b")]);
+        assert!(duplicate.unwrap_err().contains("more than once"));
+        let itself = check(&[("a", "meta://a")]);
+        assert!(itself.unwrap_err().contains("includes itself"));
+        let cycle = check(&[("a", "meta://b"), ("b", "meta://a")]);
+        assert!(cycle.unwrap_err().contains("includes itself"));
     }
 
     #[test]

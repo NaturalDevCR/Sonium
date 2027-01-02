@@ -86,7 +86,8 @@ udp_port = 0
 
 [[streams]]
 
-# Unique stream identifier (used in group assignments).
+# Unique stream identifier (used in group assignments). Required; two streams
+# cannot share one.
 id = "default"
 
 # Optional friendly name shown in the web UI.
@@ -99,6 +100,9 @@ display_name = "Main room"
 #   "tcp://127.0.0.1:4953"                           — connect to TCP PCM source, with retries
 #   "tcp-listen://0.0.0.0:4953"                      — listen for TCP PCM senders
 #   "tcp://0.0.0.0:4953?mode=server"                 — Snapcast-style listener
+#   "meta://spotify/radio"                           — the first of these streams that is
+#                                                      playing, by order of preference
+# An external process that exits, or cannot be started yet, is retried.
 source = "-"
 
 # Audio codec.
@@ -132,6 +136,10 @@ channels = 2       # 1 = mono, 2 = stereo, 6 = 5.1
 level = "info"
 ```
 
+The server also writes its log to `sonium.log` beside the configuration, where
+the web UI reads it. At 10 MB the file is renamed to `sonium.log.1`, replacing
+the previous one, so logs never take more than about 20 MB.
+
 ## `sonium-client.toml` — complete reference
 
 ```toml
@@ -142,8 +150,8 @@ server_host = "192.168.1.100"
 server_port = 1710
 
 # Extra latency offset in milliseconds.
-#   Positive: play later (compensate for Bluetooth / HDMI delay)
-#   Negative: play earlier (unusual)
+#   Positive: play earlier (compensate for Bluetooth / HDMI delay)
+#   Negative: play later (unusual)
 latency_ms = 0
 
 # Optional display name shown in the web UI. Falls back to system hostname.

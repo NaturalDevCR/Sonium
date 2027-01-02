@@ -857,3 +857,34 @@ async fn viewers_cannot_publish_metadata() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn create_group_rejects_unknown_streams_and_empty_names() {
+    for (body, status) in [
+        (
+            json!({"name": "Kitchen", "stream_id": "nope"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"name": "  ", "stream_id": ""}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (app, token) = make_app();
+        let res = app
+            .oneshot(post_json("/groups", body, &token))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn scan_rejects_a_bad_range() {
+    for cidr in ["nonsense", "0.0.0.0/0"] {
+        let (app, token) = make_app();
+        let path = format!("/discover/scan?cidr={cidr}&port=1710");
+        let res = app.oneshot(get(&path, &token)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+}

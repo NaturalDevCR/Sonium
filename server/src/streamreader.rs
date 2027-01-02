@@ -340,25 +340,39 @@ async fn run_meta(
     // "Active" threshold: a source is considered live if it sent a frame
     // within idle_timeout_ms (default 3 s).
     let active_threshold = Duration::from_millis(stream.idle_timeout_ms.unwrap_or(3_000) as u64);
-    let mut last_seen: Vec<tokio::time::Instant> = {
-        let long_ago = tokio::time::Instant::now()
-            .checked_sub(Duration::from_secs(3600))
-            .unwrap_or_else(tokio::time::Instant::now);
-        vec![long_ago; source_ids.len()]
-    };
-    let mut is_playing = false;
+    let mut last_seen: Vec<Option<tokio::time::Instant>> = vec![None; source_ids.len()];
+    let mut status = StreamStatus::Idle;
     let mut forwarding: Option<usize> = None;
 
-    while let Some(tagged) = rx.recv().await {
+    loop {
+        let tagged = match tokio::time::timeout(active_threshold, rx.recv()).await {
+            Ok(Some(tagged)) => tagged,
+            Ok(None) => break,
+            Err(_) => {
+                if status != StreamStatus::Idle {
+                    info!(meta = %stream.id, "No source is sending audio; stream idle");
+                    status = StreamStatus::Idle;
+                    state.set_stream_status(&stream.id, status.clone());
+                }
+                continue;
+            }
+        };
         let now = tokio::time::Instant::now();
-        last_seen[tagged.idx] = now;
+        last_seen[tagged.idx] = Some(now);
 
-        // Find the highest-priority (lowest index) source that is still "live".
-        let active_idx = last_seen
-            .iter()
-            .enumerate()
-            .find(|(_, t)| now.duration_since(**t) < active_threshold)
-            .map(|(i, _)| i);
+        // The highest-priority (lowest index) source that is playing. An idle
+        // source may still send silence (`silence_on_idle`), which is only
+        // worth forwarding when nothing better is available.
+        let live = |idx: &usize| {
+            last_seen[*idx].is_some_and(|seen| now.duration_since(seen) < active_threshold)
+        };
+        let playing = |idx: &usize| {
+            let status = state.stream_status(&source_ids[*idx]);
+            status.is_none_or(|status| status == StreamStatus::Playing)
+        };
+        let sources_by_priority = 0..source_ids.len();
+        let playing_idx = sources_by_priority.clone().find(|i| live(i) && playing(i));
+        let active_idx = playing_idx.or_else(|| sources_by_priority.clone().find(live));
 
         if active_idx == Some(tagged.idx) {
             if forwarding != Some(tagged.idx) {
@@ -375,11 +389,15 @@ async fn run_meta(
                     });
                 }
             }
-            bc.publish(tagged.frame.wire_bytes);
-            if !is_playing {
-                is_playing = true;
-                state.set_stream_status(&stream.id, StreamStatus::Playing);
+            let source_status = match playing_idx {
+                Some(_) => StreamStatus::Playing,
+                None => StreamStatus::Idle,
+            };
+            if status != source_status {
+                status = source_status;
+                state.set_stream_status(&stream.id, status.clone());
             }
+            bc.publish(tagged.frame.wire_bytes);
         }
     }
 
@@ -593,13 +611,34 @@ async fn run_pipe(
     loop {
         info!(stream = stream_id, command = %cmd, args = ?args, restart_count, "Starting external audio source");
 
-        let mut child = Command::new(&cmd)
+        let spawned = Command::new(&cmd)
             .args(&args)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("[{stream_id}] spawn `{cmd}`: {e}"))?;
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                // The command may be installed or its disk mounted later.
+                restart_count = restart_count.saturating_add(1);
+                let delay = pipe_restart_delay(restart_count);
+                warn!(
+                    stream = stream_id,
+                    command = %cmd,
+                    retry_in_ms = delay.as_millis(),
+                    "Cannot start external audio source: {e}"
+                );
+                state.set_stream_recovering(
+                    stream_id,
+                    u32::try_from(restart_count).unwrap_or(u32::MAX),
+                    delay.as_millis() as u64,
+                );
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+        };
 
         let stdout = child
             .stdout
@@ -625,35 +664,28 @@ async fn run_pipe(
 
         let received_frame = result.received_frame();
 
-        match child.try_wait() {
-            Ok(Some(status)) if !status.success() => {
-                let stderr_bytes = stderr_task.await.unwrap_or_default();
-                let stderr_str = String::from_utf8_lossy(&stderr_bytes);
-                let tail = stderr_str.trim();
-                if tail.is_empty() {
-                    warn!(stream = stream_id, %status, "External audio source exited");
-                } else {
-                    warn!(stream = stream_id, %status, stderr = %tail, "External audio source exited");
-                }
+        // Output usually ends just before the process does.
+        let exit = tokio::time::timeout(CHILD_EXIT_GRACE, child.wait()).await;
+        if exit.is_err() {
+            info!(
+                stream = stream_id,
+                "Stopping external audio source after input ended"
+            );
+            let _ = child.kill().await;
+        }
+        // A process it left behind may hold stderr open forever.
+        let stderr = tokio::time::timeout(CHILD_EXIT_GRACE, stderr_task).await;
+        match exit {
+            Ok(Ok(status)) if !status.success() => {
+                let stderr = stderr.ok().and_then(Result::ok).unwrap_or_default();
+                let stderr = String::from_utf8_lossy(&stderr);
+                warn!(stream = stream_id, %status, stderr = %stderr.trim(), "External audio source exited");
             }
-            Ok(Some(_status)) => {
-                let _ = stderr_task.await;
-            }
-            Ok(None) => {
-                info!(
-                    stream = stream_id,
-                    "Stopping external audio source after input ended"
-                );
-                let _ = child.kill().await;
-                let _ = stderr_task.await;
-            }
-            Err(e) => {
-                let _ = stderr_task.await;
-                warn!(
-                    stream = stream_id,
-                    "Error checking external audio source: {e}"
-                );
-            }
+            Ok(Err(e)) => warn!(
+                stream = stream_id,
+                "Error checking external audio source: {e}"
+            ),
+            _ => {}
         }
 
         match result {
@@ -676,7 +708,7 @@ async fn run_pipe(
             restart_count = 0;
         }
         restart_count = restart_count.saturating_add(1);
-        let restart_delay = Duration::from_secs((restart_count * 2).min(30));
+        let restart_delay = pipe_restart_delay(restart_count);
         info!(
             stream = stream_id,
             restart_in_ms = restart_delay.as_millis(),
@@ -684,6 +716,13 @@ async fn run_pipe(
         );
         tokio::time::sleep(restart_delay).await;
     }
+}
+
+/// How long a child process gets to exit, and its output to close, on its own.
+const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
+
+fn pipe_restart_delay(attempt: u64) -> Duration {
+    Duration::from_secs(attempt.saturating_mul(2).min(30))
 }
 
 fn parse_pipe_uri(uri: &str) -> anyhow::Result<(String, Vec<String>)> {
@@ -2178,6 +2217,102 @@ mod tests {
         sources[0].publish(Bytes::from_static(b"frame"));
         assert_eq!(next_title().await.as_deref(), Some("So What"));
         task.abort();
+    }
+
+    async fn next_status(
+        events: &mut tokio::sync::broadcast::Receiver<Event>,
+        id: &str,
+    ) -> StreamStatus {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match events.recv().await {
+                    Ok(Event::StreamStatus {
+                        stream_id, status, ..
+                    }) if stream_id == id => return status,
+                    Ok(_) => {}
+                    Err(e) => panic!("event bus: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("no status change")
+    }
+
+    /// `silence_on_idle` keeps a source sending, which must not hold on to a
+    /// meta stream while another source has something to play.
+    #[tokio::test]
+    async fn meta_prefers_a_playing_source_over_the_silence_of_an_idle_one() {
+        let registry = crate::broadcaster::new_registry();
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let mut sources = Vec::new();
+        for id in ["spotify", "radio", "meta"] {
+            state.register_stream(id, None, "pcm", "", "-", 200, false, 10, false, None, false);
+            let bc = Arc::new(Broadcaster::new(id, 200));
+            bc.set_codec_header(Bytes::from_static(b"pcm"));
+            crate::broadcaster::register(&registry, bc.clone());
+            sources.push(bc);
+        }
+        let mut stream = test_source("meta", "meta://spotify/radio".into());
+        stream.idle_timeout_ms = Some(300);
+        let mut audio = sources[2].subscribe();
+        let mut events = state.events().subscribe();
+        let task = tokio::spawn(run_meta(
+            stream,
+            sources[2].clone(),
+            state.clone(),
+            registry,
+        ));
+        while sources[1].receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        state.set_stream_status("radio", StreamStatus::Playing);
+        sources[0].publish(Bytes::from_static(b"silence"));
+        assert_eq!(audio.recv().await.unwrap().wire_bytes, "silence");
+        sources[1].publish(Bytes::from_static(b"news"));
+        assert_eq!(audio.recv().await.unwrap().wire_bytes, "news");
+        assert_eq!(
+            next_status(&mut events, "meta").await,
+            StreamStatus::Playing
+        );
+
+        // Nothing at all arrives any more.
+        assert_eq!(next_status(&mut events, "meta").await, StreamStatus::Idle);
+        task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_source_starts_once_its_command_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sonium-late-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("source");
+        let (mut audio, state, _cancel, task) =
+            start(test_source("late", format!("pipe://{}", script.display())));
+        state.register_stream(
+            "late", None, "pcm", "", "-", 200, false, 10, false, None, false,
+        );
+        timeout(Duration::from_secs(1), async {
+            while state.stream_status("late") != Some(StreamStatus::Recovering) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the missing command was not reported");
+
+        let staged = dir.join("staged");
+        std::fs::write(&staged, "#!/bin/sh\nhead -c 160 /dev/zero\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&staged, &script).unwrap();
+        let frame = timeout(Duration::from_secs(4), audio.recv()).await;
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        frame.expect("the command was not retried").unwrap();
     }
 
     #[tokio::test]

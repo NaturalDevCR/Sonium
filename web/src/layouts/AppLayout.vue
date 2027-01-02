@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRoute, useRouter, RouterView } from 'vue-router';
 import { useAuthStore } from '@/stores/auth';
 import { useServerStore } from '@/stores/server';
@@ -8,6 +8,10 @@ const auth = useAuthStore();
 const store = useServerStore();
 const route = useRoute();
 const router = useRouter();
+
+// Every page inside the layout shows live state.
+onMounted(() => store.init());
+onUnmounted(() => store.stopLiveUpdates());
 
 const mobileMenuOpen = ref(false);
 
@@ -21,7 +25,7 @@ const navItems = computed(() => [
 ]);
 
 const adminItems = [
-  { to: '/admin',          label: 'Overview', icon: 'mdi-view-dashboard-outline' },
+  { to: '/admin/dashboard', label: 'Overview', icon: 'mdi-view-dashboard-outline' },
   { to: '/admin/streams',  label: 'Streams',  icon: 'mdi-music-box-multiple-outline' },
   { to: '/admin/groups',   label: 'Groups',   icon: 'mdi-speaker-multiple' },
   { to: '/admin/clients',  label: 'Clients',  icon: 'mdi-devices' },

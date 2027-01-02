@@ -61,6 +61,33 @@ struct StateFile {
     streams: Vec<PersistedStream>,
 }
 
+/// Replace the contents of a file the operator owns, in one step where the
+/// file system allows it, so that a crash cannot leave half a file.
+///
+/// Keeps the file's permissions, and writes through a symbolic link.
+pub(crate) fn replace_contents(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}-{}.tmp", uuid::Uuid::new_v4()));
+    // A file that is mounted on its own (Docker), or one in a directory that
+    // is not writable, can only be overwritten in place.
+    let Ok(mut file) = std::fs::File::create_new(&temp) else {
+        return std::fs::write(&path, contents);
+    };
+    let staged = (|| {
+        file.write_all(contents)?;
+        if let Ok(existing) = std::fs::metadata(&path) {
+            std::fs::set_permissions(&temp, existing.permissions())?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    let result = staged
+        .and_then(|()| replace_file(&temp, &path).or_else(|_| std::fs::write(&path, contents)));
+    let _ = std::fs::remove_file(&temp);
+    result
+}
+
 // ── PersistenceStore ──────────────────────────────────────────────────────
 
 /// Thin wrapper around the JSON state file.
@@ -236,5 +263,27 @@ mod tests {
         assert!(seen.contains("\"old\""), "the old file was modified");
         assert_eq!(store.load().0[0].id, "new");
         assert_eq!(files(dir.path()), [STATE_FILE], "no temporary files left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_contents_keeps_permissions_and_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempdir().unwrap();
+        let (file, link) = (dir.path().join("real.toml"), dir.path().join("link.toml"));
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&file, &link).unwrap();
+
+        replace_contents(&link, b"new").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert!(link.is_symlink());
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert_eq!(files(dir.path()).len(), 2);
+
+        // Also works for a file that does not exist yet.
+        replace_contents(&dir.path().join("first.toml"), b"new").unwrap();
     }
 }
