@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// About 170 ms. Shorter windows cannot tell low notes apart.
 const SIZE: usize = 8192;
@@ -20,7 +20,7 @@ const MIN_BINS: f32 = 3.0;
 const FLOOR_DB: f32 = -100.0;
 
 /// Levels in dB. A sine wave at full scale reaches 0.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Spectrum {
     /// After the high-pass filter, before automatic level control.
     pub agc_input: Vec<f32>,

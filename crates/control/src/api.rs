@@ -36,6 +36,7 @@ pub fn router(state: AppState) -> Router {
         .route("/status", get(get_status))
         .route("/clients", get(get_clients))
         .route("/clients/:id/dsp", get(get_client_dsp))
+        .route("/dsp/presets", get(get_dsp_presets))
         .route("/groups", get(get_groups))
         .route("/streams", get(get_streams))
         .route("/media", get(get_media))
@@ -52,6 +53,8 @@ pub fn router(state: AppState) -> Router {
         .route("/clients/:id/volume", patch(patch_volume))
         .route("/clients/:id/latency", patch(patch_latency))
         .route("/clients/:id/dsp", put(put_client_dsp))
+        .route("/dsp/presets", post(post_dsp_preset))
+        .route("/dsp/presets/:id", delete(delete_dsp_preset))
         .route("/clients/:id/observability", patch(patch_observability))
         .route("/clients/:id/group", patch(patch_client_group))
         .route("/clients/:id/name", patch(patch_client_name))
@@ -244,6 +247,31 @@ async fn put_client_dsp(
     match s.set_client_dsp(&id, body.enabled, body.settings) {
         Some(dsp) => Json(ClientDspView::from(dsp)).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn get_dsp_presets(State(s): State<AppState>) -> Response {
+    Json(s.dsp_presets()).into_response()
+}
+
+#[derive(Deserialize)]
+struct DspPresetBody {
+    name: String,
+    settings: sonium_protocol::messages::DspSettings,
+}
+
+async fn post_dsp_preset(State(s): State<AppState>, Json(body): Json<DspPresetBody>) -> Response {
+    match s.save_dsp_preset(&body.name, body.settings) {
+        Ok(preset) => Json(preset).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+    }
+}
+
+async fn delete_dsp_preset(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    if s.delete_dsp_preset(&id) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
     }
 }
 
@@ -861,6 +889,14 @@ async fn ws_handler(
         .on_upgrade(move |socket| handle_ws(socket, s, auth, admitted))
 }
 
+/// What a browser may ask for over the WebSocket.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsRequest {
+    /// Send the levels of the speaker processing of this client, or of none.
+    WatchDsp { client_id: Option<String> },
+}
+
 async fn handle_ws(
     mut socket: axum::extract::ws::WebSocket,
     state: AppState,
@@ -873,8 +909,12 @@ async fn handle_ws(
     let mut rx = state.events().subscribe();
     let mut session_check = tokio::time::interval(Duration::from_secs(1));
     session_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut watch: Option<crate::meters::MeterWatch> = None;
+    // Levels of audio that is not heard yet.
+    let mut readings = std::collections::VecDeque::<crate::meters::Reading>::new();
 
     loop {
+        let due = readings.front().map(|reading| reading.due);
         tokio::select! {
             _ = session_check.tick() => {
                 if !auth.verify_ws_ticket_claims(&admitted) {
@@ -902,8 +942,29 @@ async fn handle_ws(
                 }
             }
             msg = socket.recv() => {
-                // Close or error from client
-                if msg.is_none() { break; }
+                match msg {
+                    None => break,
+                    Some(Ok(WsMsg::Text(text))) => {
+                        if let Ok(WsRequest::WatchDsp { client_id }) = serde_json::from_str(&text) {
+                            readings.clear();
+                            watch = client_id.map(|id| state.meters().watch(&id));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            reading = async { watch.as_mut().unwrap().next().await }, if watch.is_some() => {
+                // More than any buffer holds.
+                if readings.len() < 512 {
+                    readings.push_back(reading);
+                }
+            }
+            () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                if let Some(reading) = readings.pop_front() {
+                    if socket.send(WsMsg::Text(reading.json.to_string())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     }

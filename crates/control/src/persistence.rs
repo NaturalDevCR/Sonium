@@ -59,13 +59,27 @@ pub struct PersistedStream {
     pub eq_enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StateFile {
-    version: u32,
-    groups: Vec<PersistedGroup>,
-    clients: Vec<PersistedClient>,
+/// Everything that survives a restart.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedState {
+    pub groups: Vec<PersistedGroup>,
+    pub clients: Vec<PersistedClient>,
     #[serde(default)]
-    streams: Vec<PersistedStream>,
+    pub streams: Vec<PersistedStream>,
+    /// Sounds that users saved for the speaker processing.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::dsp::lenient_presets"
+    )]
+    pub dsp_presets: Vec<crate::dsp::DspPreset>,
+}
+
+#[derive(Serialize)]
+struct StateFile<'a> {
+    version: u32,
+    #[serde(flatten)]
+    state: &'a SavedState,
 }
 
 // ── PersistenceStore ──────────────────────────────────────────────────────
@@ -88,31 +102,25 @@ impl PersistenceStore {
 
     /// Load persisted state from disk.  Returns an empty state if the file
     /// does not exist yet (first run) or is unreadable.
-    pub fn load(
-        &self,
-    ) -> (
-        Vec<PersistedGroup>,
-        Vec<PersistedClient>,
-        Vec<PersistedStream>,
-    ) {
+    pub fn load(&self) -> SavedState {
         if !self.path.exists() {
-            return (Vec::new(), Vec::new(), Vec::new());
+            return SavedState::default();
         }
         match self.try_load() {
-            Ok((groups, clients, streams)) => {
+            Ok(state) => {
                 info!(
                     path = %self.path.display(),
-                    groups = groups.len(),
-                    clients = clients.len(),
-                    streams = streams.len(),
+                    groups = state.groups.len(),
+                    clients = state.clients.len(),
+                    streams = state.streams.len(),
                     "Loaded persisted state"
                 );
-                (groups, clients, streams)
+                state
             }
             Err(e) => {
                 warn!(path = %self.path.display(), "Failed to load state file: {e} — starting fresh");
                 self.set_aside();
-                (Vec::new(), Vec::new(), Vec::new())
+                SavedState::default()
             }
         }
     }
@@ -129,30 +137,16 @@ impl PersistenceStore {
         }
     }
 
-    fn try_load(
-        &self,
-    ) -> anyhow::Result<(
-        Vec<PersistedGroup>,
-        Vec<PersistedClient>,
-        Vec<PersistedStream>,
-    )> {
+    fn try_load(&self) -> anyhow::Result<SavedState> {
         let raw = std::fs::read_to_string(&self.path)?;
-        let file: StateFile = serde_json::from_str(&raw)?;
-        Ok((file.groups, file.clients, file.streams))
+        Ok(serde_json::from_str(&raw)?)
     }
 
-    /// Persist the current groups, clients and streams to disk.
-    pub fn save(
-        &self,
-        groups: &[PersistedGroup],
-        clients: &[PersistedClient],
-        streams: &[PersistedStream],
-    ) {
+    /// Persist the current state to disk.
+    pub fn save(&self, state: &SavedState) {
         let file = StateFile {
             version: CURRENT_VERSION,
-            groups: groups.to_vec(),
-            clients: clients.to_vec(),
-            streams: streams.to_vec(),
+            state,
         };
         match serde_json::to_string_pretty(&file) {
             Ok(json) => {
@@ -198,11 +192,15 @@ mod tests {
             .collect()
     }
 
-    fn group(id: &str) -> PersistedGroup {
-        PersistedGroup {
-            id: id.into(),
-            name: id.into(),
+    fn groups(ids: &[&str]) -> SavedState {
+        let group = |id: &&str| PersistedGroup {
+            id: id.to_string(),
+            name: id.to_string(),
             stream_id: "default".into(),
+        };
+        SavedState {
+            groups: ids.iter().map(group).collect(),
+            ..Default::default()
         }
     }
 
@@ -213,12 +211,12 @@ mod tests {
         let truncated = r#"{"version":1,"groups":[{"id":"kitchen","na"#;
         std::fs::write(dir.path().join(STATE_FILE), truncated).unwrap();
 
-        assert!(store.load().0.is_empty());
-        store.save(&[group("new")], &[], &[]);
+        assert!(store.load().groups.is_empty());
+        store.save(&groups(&["new"]));
 
         let files = files(dir.path());
         assert_eq!(files.len(), 2, "{files:?}");
-        assert_eq!(store.load().0[0].id, "new");
+        assert_eq!(store.load().groups[0].id, "new");
         let kept = files.iter().find(|f| f.contains("corrupt")).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join(kept)).unwrap(),
@@ -233,15 +231,15 @@ mod tests {
         use std::io::Read;
         let dir = tempdir().unwrap();
         let store = PersistenceStore::new(dir.path());
-        store.save(&[group("old")], &[], &[]);
+        store.save(&groups(&["old"]));
         let mut open = std::fs::File::open(dir.path().join(STATE_FILE)).unwrap();
 
-        store.save(&[group("new")], &[], &[]);
+        store.save(&groups(&["new"]));
 
         let mut seen = String::new();
         open.read_to_string(&mut seen).unwrap();
         assert!(seen.contains("\"old\""), "the old file was modified");
-        assert_eq!(store.load().0[0].id, "new");
+        assert_eq!(store.load().groups[0].id, "new");
         assert_eq!(files(dir.path()), [STATE_FILE], "no temporary files left");
     }
 }

@@ -259,6 +259,7 @@ fn server_settings_json_encoding() {
         server_udp_port: 0,
         dsp: None,
         dsp_reserve_ms: 0,
+        dsp_meters: false,
     };
     let (_, msg) = parse(&wire(&Message::ServerSettings(ss)));
 

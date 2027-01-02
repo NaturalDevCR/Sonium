@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 sonium-common    = { path = "../common" }
+sonium-dsp       = { path = "../dsp" }
 sonium-protocol  = { path = "../protocol" }
 sonium-transport = { path = "../transport" }
 

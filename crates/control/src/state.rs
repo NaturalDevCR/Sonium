@@ -27,7 +27,9 @@ use crate::announcements::{
 };
 use crate::media::{MediaSession, PlayMediaRequest};
 use crate::metadata::StreamMetadata;
-use crate::persistence::{PersistedClient, PersistedGroup, PersistedStream, PersistenceStore};
+use crate::persistence::{
+    PersistedClient, PersistedGroup, PersistedStream, PersistenceStore, SavedState,
+};
 use crate::playback::{NewPlayback, Playback, PlaybackEntry, PlaybackRequest};
 use crate::ws::EventBus;
 use sonium_common::config::validate_client_id;
@@ -220,6 +222,9 @@ pub struct ServerState {
     events: Arc<EventBus>,
     start_time: DateTime<Utc>,
     persistence: Option<Arc<PersistenceStore>>,
+    /// Without the built-in ones.
+    dsp_presets: RwLock<Vec<crate::dsp::DspPreset>>,
+    meters: Arc<crate::meters::MeterHub>,
     /// Snapshot of stream settings loaded at startup.
     saved_streams: Vec<PersistedStream>,
     /// Active media transport configuration (runtime-mutable via control API).
@@ -399,6 +404,8 @@ impl ServerState {
             events,
             start_time: Utc::now(),
             persistence,
+            dsp_presets: RwLock::default(),
+            meters: Arc::default(),
             saved_streams,
             transport: parking_lot::Mutex::new(TransportState {
                 mode: TransportMode::Tcp,
@@ -523,7 +530,12 @@ impl ServerState {
             })
             .collect();
 
-        store.save(&groups, &clients, &streams);
+        store.save(&SavedState {
+            groups,
+            clients,
+            streams,
+            dsp_presets: self.dsp_presets.read().clone(),
+        });
     }
 
     fn announcement_clients_in_group(&self, group_id: &str) -> Vec<AnnouncementClient> {
@@ -865,6 +877,62 @@ impl ServerState {
             }
         });
         current
+    }
+
+    /// Live levels of the speaker processing.
+    pub fn meters(&self) -> &Arc<crate::meters::MeterHub> {
+        &self.meters
+    }
+
+    /// Call before accepting connections.
+    pub fn restore_dsp_presets(&self, saved: Vec<crate::dsp::DspPreset>) {
+        *self.dsp_presets.write() = saved;
+    }
+
+    /// The built-in presets, followed by those of the users.
+    pub fn dsp_presets(&self) -> Vec<crate::dsp::DspPreset> {
+        let mut presets = crate::dsp::DspPreset::builtin();
+        presets.extend(self.dsp_presets.read().iter().cloned());
+        presets
+    }
+
+    /// Save a sound under a name. Another one with this name is replaced.
+    pub fn save_dsp_preset(
+        &self,
+        name: &str,
+        settings: sonium_protocol::messages::DspSettings,
+    ) -> Result<crate::dsp::DspPreset, String> {
+        let mut preset = crate::dsp::DspPreset::new(name, settings)?;
+        {
+            let mut presets = self.dsp_presets.write();
+            if let Some(old) = presets.iter_mut().find(|p| p.is_called(&preset.name)) {
+                preset.id.clone_from(&old.id);
+                *old = preset.clone();
+            } else if presets.len() >= crate::dsp::MAX_PRESETS {
+                return Err(format!(
+                    "there are already {} presets",
+                    crate::dsp::MAX_PRESETS
+                ));
+            } else {
+                presets.push(preset.clone());
+            }
+        }
+        self.persist();
+        Ok(preset)
+    }
+
+    /// Returns `false` for an unknown or built-in preset.
+    pub fn delete_dsp_preset(&self, id: &str) -> bool {
+        let deleted = {
+            let mut presets = self.dsp_presets.write();
+            let before = presets.len();
+            presets.retain(|p| p.id != id);
+            presets.len() < before
+        };
+        if deleted {
+            self.persist();
+        }
+        deleted
     }
 
     /// Enable or disable diagnostic health reporting for a client.
@@ -2167,7 +2235,11 @@ mod tests {
         play(&s, "play-1", &["a"]);
         assert!(!s.set_group_stream("default", "play-1"));
         s.set_volume("a", 40, false);
-        assert!(!persistence.load().2.iter().any(|st| st.id == "play-1"));
+        assert!(!persistence
+            .load()
+            .streams
+            .iter()
+            .any(|st| st.id == "play-1"));
     }
 
     #[test]
@@ -2561,7 +2633,7 @@ mod tests {
             done_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             "deletion must finish instead of recursively locking clients during persistence"
         );
-        let (_, clients, _) = persistence.load();
+        let clients = persistence.load().clients;
         assert!(
             clients.is_empty(),
             "deleted client must not remain persisted"
@@ -2625,7 +2697,14 @@ mod tests {
         s.client_disconnected_generation("pi-1", generation);
         assert_eq!(s.get_client("pi-1").unwrap().dsp.report, None);
 
-        let restarted = new(store.load().1);
+        s.save_dsp_preset("Patio", settings.clone()).unwrap();
+
+        let saved = store.load();
+        let restarted = new(saved.clients);
+        restarted.restore_dsp_presets(saved.dsp_presets);
+        let presets = restarted.dsp_presets();
+        assert_eq!(presets.last().unwrap().name, "Patio");
+        assert!(!presets.last().unwrap().builtin);
         let dsp = restarted.get_client("pi-1").unwrap().dsp;
         assert!(dsp.enabled && !dsp.supported && dsp.report.is_none());
         assert_eq!(*dsp.settings, settings);

@@ -75,6 +75,78 @@ impl ClientDsp {
     }
 }
 
+/// A sound that can be used for any speaker.
+///
+/// The settings never contain those of the speaker itself (channels, crossovers, delays), which
+/// depend on where it stands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DspPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_deserializing)]
+    pub builtin: bool,
+    pub settings: DspSettings,
+}
+
+pub const MAX_PRESETS: usize = 100;
+const MAX_PRESET_NAME: usize = 60;
+
+impl DspPreset {
+    pub fn builtin() -> Vec<Self> {
+        sonium_dsp::Preset::ALL
+            .iter()
+            .map(|preset| {
+                let name = format!("{preset:?}");
+                Self {
+                    id: name.to_lowercase(),
+                    name,
+                    builtin: true,
+                    settings: DspSettings::preset(*preset),
+                }
+            })
+            .collect()
+    }
+
+    /// A preset with a new ID, or why it is not possible.
+    pub fn new(name: &str, mut settings: DspSettings) -> Result<Self, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > MAX_PRESET_NAME {
+            return Err(format!("a name has 1 to {MAX_PRESET_NAME} characters"));
+        }
+        if Self::builtin().iter().any(|p| p.is_called(name)) {
+            return Err(format!("{name} is a built-in preset"));
+        }
+        settings.validate().map_err(|error| error.to_string())?;
+        settings.speaker = Default::default();
+        Ok(Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.to_owned(),
+            builtin: false,
+            settings,
+        })
+    }
+
+    pub fn is_called(&self, name: &str) -> bool {
+        self.name.to_lowercase() == name.to_lowercase()
+    }
+}
+
+/// Leaves out what this version cannot read, like [`lenient`].
+pub(crate) fn lenient_presets<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<DspPreset>, D::Error> {
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(values
+        .into_iter()
+        .filter_map(|value| {
+            let preset: DspPreset = serde_json::from_value(value)
+                .map_err(|error| tracing::warn!(%error, "Ignoring unreadable preset"))
+                .ok()?;
+            preset.settings.validate().is_ok().then_some(preset)
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

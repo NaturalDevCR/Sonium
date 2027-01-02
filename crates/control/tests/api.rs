@@ -1027,3 +1027,130 @@ async fn client_dsp_is_read_changed_and_validated() {
     let ghost = put_json("/clients/ghost/dsp", json!({"enabled": false}), &token);
     assert_eq!(send(ghost).await.unwrap().status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn presets_are_listed_saved_replaced_and_deleted() {
+    let (app, _state, token) = make_app_with_state();
+    let send = |request| app.clone().oneshot(request);
+    let list = || async {
+        let resp = send(get("/dsp/presets", &token)).await.unwrap();
+        json_body(resp.into_body())
+            .await
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let builtin = list().await;
+    assert_eq!(builtin.len(), 5);
+    assert!(builtin.iter().all(|p| p["builtin"] == true));
+    assert_eq!(builtin[0]["id"], "neutral");
+
+    let post = |body| {
+        let mut request = put_json("/dsp/presets", body, &token);
+        *request.method_mut() = axum::http::Method::POST;
+        request
+    };
+    let sound = json!({"name": " Patio ", "settings": {
+        "limiter": {"drive_db": 3},
+        "speaker": {"channel_mode": "left"},
+    }});
+    let resp = send(post(sound)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let saved = json_body(resp.into_body()).await;
+    assert_eq!(saved["name"], "Patio");
+    // Crossovers and delays belong to a speaker, not to a sound.
+    assert_eq!(saved["settings"]["speaker"]["channel_mode"], "stereo");
+
+    let again = json!({"name": "patio", "settings": {"limiter": {"drive_db": 5}}});
+    let resp = send(post(again)).await.unwrap();
+    let replaced = json_body(resp.into_body()).await;
+    assert_eq!(replaced["id"], saved["id"]);
+    let presets = list().await;
+    assert_eq!(presets.len(), 6);
+    assert_eq!(presets[5]["settings"]["limiter"]["drive_db"], 5.0);
+
+    for wrong in [
+        json!({"name": "  ", "settings": {}}),
+        json!({"name": "x".repeat(61), "settings": {}}),
+        json!({"name": "Neutral", "settings": {}}),
+        json!({"name": "Loud", "settings": {"limiter": {"drive_db": 99}}}),
+    ] {
+        let resp = send(post(wrong)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let delete = |id: &str| {
+        let mut request = get(&format!("/dsp/presets/{id}"), &token);
+        *request.method_mut() = axum::http::Method::DELETE;
+        request
+    };
+    let id = saved["id"].as_str().unwrap();
+    let status = |resp: axum::response::Response| resp.status();
+    assert_eq!(
+        status(send(delete(id)).await.unwrap()),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        status(send(delete(id)).await.unwrap()),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status(send(delete("neutral")).await.unwrap()),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(list().await.len(), 5);
+}
+
+#[tokio::test]
+async fn a_websocket_gets_the_meters_it_asks_for_when_they_are_heard() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let state = Arc::new(ServerState::new(
+        Arc::new(EventBus::new()),
+        None,
+        vec![],
+        vec![],
+    ));
+    let (auth, token) = test_auth();
+    let ticket = auth.issue_ws_ticket(&token).ok().unwrap();
+    let (port, _server) = start_ws_test_server(state.clone(), auth).await;
+    let request = ws_request(&format!("ws://127.0.0.1:{port}/events"), &ticket);
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+    async fn until(condition: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("did not happen");
+    }
+    let watch =
+        |id: Value| Message::Text(json!({"type": "watch_dsp", "client_id": id}).to_string());
+    ws.send(Message::Text("nonsense".into())).await.unwrap();
+    ws.send(watch(json!("kitchen"))).await.unwrap();
+    until(|| state.meters().is_watched("kitchen")).await;
+
+    let mut meters = sonium_protocol::messages::DspMeters {
+        playout_us: 200_000,
+        ..Default::default()
+    };
+    meters.meters.agc_gain_db = 1.5;
+    let sent = std::time::Instant::now();
+    state.meters().publish("kitchen", &meters, 0);
+    let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+        panic!("expected text");
+    };
+    assert!(sent.elapsed() >= std::time::Duration::from_millis(190));
+    let reading: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reading["type"], "dsp_meters");
+    assert_eq!(reading["client_id"], "kitchen");
+    assert_eq!(reading["meters"]["agc_gain_db"], 1.5);
+
+    ws.send(watch(json!("porch"))).await.unwrap();
+    until(|| state.meters().is_watched("porch") && !state.meters().is_watched("kitchen")).await;
+    drop(ws);
+    until(|| !state.meters().is_watched("porch")).await;
+}

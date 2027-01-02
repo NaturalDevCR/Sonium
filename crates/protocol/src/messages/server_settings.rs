@@ -92,6 +92,9 @@ pub struct ServerSettings {
     /// Part of `buffer_ms` that makes up for the speaker processing of the clients of the stream.
     #[serde(default)]
     pub dsp_reserve_ms: u32,
+    /// Somebody looks at the meters of the speaker processing: send [`super::DspMeters`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dsp_meters: bool,
 }
 
 impl Default for ServerSettings {
@@ -109,6 +112,7 @@ impl Default for ServerSettings {
             server_udp_port: 0,
             dsp: None,
             dsp_reserve_ms: 0,
+            dsp_meters: false,
         }
     }
 }

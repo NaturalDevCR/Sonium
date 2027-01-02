@@ -212,14 +212,14 @@ async fn main() -> anyhow::Result<()> {
 
     // State persistence: load from sonium-state.json.
     let persistence = Arc::new(PersistenceStore::new(&config_dir));
-    let (saved_groups, saved_clients, saved_streams) = persistence.load();
+    let saved = persistence.load();
 
     let events = Arc::new(EventBus::new());
     let state = Arc::new(ServerState::new_with_known_client_limit(
         events,
         Some(persistence),
-        saved_clients,
-        saved_streams,
+        saved.clients,
+        saved.streams,
         cfg.server.max_known_clients,
     ));
     state.set_client_removal_hook(Arc::new(metrics::forget_client));
@@ -243,7 +243,8 @@ async fn main() -> anyhow::Result<()> {
     state.set_timezone(cfg.timezone.clone());
 
     // Restore persisted groups before any clients connect.
-    state.restore_groups(saved_groups);
+    state.restore_groups(saved.groups);
+    state.restore_dsp_presets(saved.dsp_presets);
 
     // ── One stream reader per configured source ───────────────────────────
     for stream_cfg in &cfg.streams {

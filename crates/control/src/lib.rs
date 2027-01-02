@@ -22,6 +22,7 @@ pub mod discovery;
 pub mod dsp;
 pub mod media;
 pub mod metadata;
+pub mod meters;
 pub mod persistence;
 pub mod playback;
 pub mod state;

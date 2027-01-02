@@ -12,7 +12,7 @@ pub mod wire_chunk;
 
 pub use client_info::ClientInfo;
 pub use codec_header::CodecHeader;
-pub use dsp::{DspConfig, DspReport, DspSettings, DSP_VERSION};
+pub use dsp::{DspConfig, DspMeters, DspReport, DspSettings, DSP_VERSION};
 pub use error::ErrorMsg;
 pub use group_sync::GroupSync;
 pub use health_report::{jitter_warning_ms, low_buffer_warning_ms, AudioHealthState, HealthReport};
@@ -38,6 +38,8 @@ pub enum Message {
     HealthReport(HealthReport),
     GroupSync(GroupSync),
     DspReport(DspReport),
+    /// Boxed: much larger than the others.
+    DspMeters(Box<DspMeters>),
 }
 
 impl Message {
@@ -54,6 +56,7 @@ impl Message {
             Self::HealthReport(_) => MessageType::HealthReport,
             Self::GroupSync(_) => MessageType::GroupSync,
             Self::DspReport(_) => MessageType::DspReport,
+            Self::DspMeters(_) => MessageType::DspMeters,
         }
     }
 
@@ -75,6 +78,7 @@ impl Message {
             MessageType::HealthReport => Ok(Self::HealthReport(HealthReport::decode(payload)?)),
             MessageType::GroupSync => Ok(Self::GroupSync(GroupSync::decode(payload)?)),
             MessageType::DspReport => Ok(Self::DspReport(DspReport::decode(payload)?)),
+            MessageType::DspMeters => Ok(Self::DspMeters(Box::new(DspMeters::decode(payload)?))),
             MessageType::Base => Err(SoniumError::Protocol("base message unsupported".into())),
         }
     }
@@ -112,6 +116,7 @@ impl Message {
             Self::HealthReport(m) => m.encode(),
             Self::GroupSync(m) => m.encode(),
             Self::DspReport(m) => m.encode(),
+            Self::DspMeters(m) => m.encode(),
         }
     }
 }

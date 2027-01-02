@@ -8,12 +8,14 @@
 
 use sonium_common::SampleFormat;
 use sonium_dsp::Chain;
-use sonium_protocol::messages::{DspConfig, DspReport, EqBand, ServerSettings};
+use sonium_protocol::messages::{DspConfig, DspMeters, DspReport, EqBand, ServerSettings};
 
 use crate::eq::SmoothedEqProcessor;
 
 /// Timestamps of consecutive chunks may differ this much from the length of the audio.
 const GAP_TOLERANCE_US: i64 = 2_000;
+/// While somebody watches, the levels are measured this often.
+const METERS_PER_SECOND: u32 = 12;
 
 /// Audio and the server time at which it has to be heard.
 pub type Scheduled = (i64, Vec<i16>);
@@ -32,6 +34,11 @@ pub struct AudioPath {
     ending: Option<Chain>,
     dsp_error: Option<String>,
     reported: Option<DspReport>,
+    /// Somebody watches the levels.
+    metering: bool,
+    /// Frames since the last measurement.
+    unmeasured: usize,
+    measured: Option<DspMeters>,
     volume: u8,
     muted: bool,
     soft_volume: SoftVolume,
@@ -66,6 +73,7 @@ impl AudioPath {
     pub fn configure(&mut self, settings: &ServerSettings) {
         self.volume = settings.volume.min(100);
         self.muted = settings.muted;
+        self.metering = settings.dsp_meters;
         if self.eq_enabled != settings.eq_enabled || self.eq_bands != settings.eq_bands {
             self.eq_enabled = settings.eq_enabled;
             self.eq_bands.clone_from(&settings.eq_bands);
@@ -77,6 +85,9 @@ impl AudioPath {
         if revision(&self.dsp) != revision(&settings.dsp) {
             self.dsp.clone_from(&settings.dsp);
             self.apply_dsp();
+        }
+        if let Some(chain) = self.chain.as_mut() {
+            chain.analyze(self.metering);
         }
     }
 
@@ -100,7 +111,9 @@ impl AudioPath {
         match (settings, self.chain.as_mut()) {
             (Ok(Some(settings)), Some(chain)) => chain.apply(settings),
             (Ok(Some(settings)), None) => {
-                self.chain = Some(Chain::new(format.rate, settings));
+                let mut chain = Chain::new(format.rate, settings);
+                chain.analyze(self.metering);
+                self.chain = Some(chain);
                 self.starting = true;
             }
             (Ok(None), _) => self.ending = self.chain.take().or(self.ending.take()),
@@ -138,6 +151,11 @@ impl AudioPath {
         Some(report)
     }
 
+    /// Levels of the speaker processing, if somebody watches and it is time for new ones.
+    pub fn take_meters(&mut self) -> Option<DspMeters> {
+        self.measured.take()
+    }
+
     /// Process one decoded chunk. `ts_us` is its time on the server and `delay_us` how much later
     /// it has to be heard.
     pub fn process(
@@ -155,6 +173,7 @@ impl AudioPath {
         }
         let channels = format.channels as usize;
         let rate = i64::from(format.rate);
+        let frames = samples.len() / channels;
         let mut out = Vec::with_capacity(2);
         let tail = self.take_tail(ts_us, rate);
         if let Some((tail_ts_us, mut audio)) = tail {
@@ -183,6 +202,16 @@ impl AudioPath {
             } else {
                 playout_us -= self.latency_us(&chain);
             }
+            self.unmeasured += frames;
+            if self.metering && self.unmeasured >= (format.rate / METERS_PER_SECOND) as usize {
+                self.unmeasured = 0;
+                self.measured = Some(DspMeters {
+                    playout_us: ts_us + delay_us - self.latency_us(&chain)
+                        + frames as i64 * 1_000_000 / rate,
+                    meters: chain.take_meters(),
+                    spectrum: chain.spectrum(),
+                });
+            }
             self.chain = Some(chain);
         }
         self.soft_volume
@@ -192,8 +221,7 @@ impl AudioPath {
             out.push((playout_us, to_i16(&audio)));
         }
 
-        let frames = (samples.len() / channels) as i64;
-        self.next_ts_us = Some(ts_us + frames * 1_000_000 / rate);
+        self.next_ts_us = Some(ts_us + frames as i64 * 1_000_000 / rate);
         out
     }
 
@@ -465,6 +493,54 @@ mod tests {
 
         let mut wrong = path(2, &settings(1, true, |s| s.limiter.drive_db = 99.0));
         assert!(wrong.take_report().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn measures_only_while_somebody_watches() {
+        let mut watched = settings(1, true, |_| ());
+        let mut path = path(2, &watched);
+        let run = |path: &mut AudioPath, from: usize| -> Vec<DspMeters> {
+            (from..from + 50)
+                .filter_map(|i| {
+                    path.process(&noise(CHUNK, 2, i as u32 + 1), ts(i), DELAY_US, 0);
+                    path.take_meters()
+                })
+                .collect()
+        };
+        assert!(run(&mut path, 0).is_empty());
+
+        watched.dsp_meters = true;
+        path.configure(&watched);
+        let readings = run(&mut path, 50);
+        // Ten to fifteen per second.
+        assert!((10..=15).contains(&readings.len()), "{}", readings.len());
+        for reading in &readings {
+            assert!(reading.spectrum.is_some());
+            assert!(reading.meters.output_peak_db > -30.0);
+        }
+        // They belong to the end of a chunk, when that is heard.
+        let heard = DELAY_US - 5_146;
+        assert!(readings
+            .iter()
+            .all(|r| (r.playout_us - heard) % 20_000 == 0));
+        assert!(readings[0].playout_us > ts(50) + heard);
+
+        watched.dsp_meters = false;
+        path.configure(&watched);
+        assert!(run(&mut path, 100).is_empty());
+    }
+
+    #[test]
+    fn a_new_stream_or_chain_is_measured_as_well() {
+        let mut watched = settings(1, true, |_| ());
+        watched.dsp_meters = true;
+        let mut path = path(1, &watched);
+        path.set_format(SampleFormat::new(44_100, 16, 1));
+        let measured = (0..10).any(|i| {
+            path.process(&noise(882, 1, i as u32 + 1), ts(i), DELAY_US, 0);
+            path.take_meters().is_some_and(|m| m.spectrum.is_some())
+        });
+        assert!(measured);
     }
 
     #[test]

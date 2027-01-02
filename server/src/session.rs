@@ -45,7 +45,7 @@ use sonium_protocol::{
     header::{validate_payload_size, HEADER_SIZE},
     messages::{
         jitter_warning_ms, low_buffer_warning_ms, AnnouncementControlV1, AudioHealthState,
-        DspReport, HealthReport, Message, ServerSettings, TimeMsg,
+        DspMeters, DspReport, HealthReport, Message, ServerSettings, TimeMsg,
     },
     MessageHeader, MessageType, Timestamp,
 };
@@ -578,6 +578,7 @@ async fn session_loop(
         None => TransportMode::Tcp,
     };
 
+    let mut meter_changes = state.meters().changes();
     // Queue initial ServerSettings via control channel.
     let settings = current_settings(
         &state,
@@ -588,6 +589,7 @@ async fn session_loop(
         &effective_mode,
         server_udp_port,
     );
+    let mut metered = settings.dsp_meters;
     let mut dsp_revision = settings.dsp.as_ref().map(|dsp| dsp.revision);
     push_settings(&ctrl_tx, settings)?;
     info!(%peer, buffer_ms = buffer.ms(), "ServerSettings sent to client");
@@ -749,6 +751,17 @@ async fn session_loop(
                     break Err(error);
                 }
                 debug!(%peer, stream = %stream_id, buffer_ms = buffer.ms(), "Auto buffer adjusted");
+            }
+
+            // ── Somebody started or stopped watching the levels ───────────
+            Ok(()) = meter_changes.changed() => {
+                let settings = current_settings(&state, client_id, &stream_id, &buffer, &cfg, &effective_mode, server_udp_port);
+                if settings.dsp_meters != metered {
+                    metered = settings.dsp_meters;
+                    if let Err(error) = push_settings(&ctrl_tx, settings) {
+                        break Err(error);
+                    }
+                }
             }
 
             // ── Incoming message from client ──────────────────────────────
@@ -1106,6 +1119,8 @@ fn current_settings(
         observability_enabled: client.as_ref().is_some_and(|c| c.observability_enabled),
         transport_mode: transport.to_string(),
         server_udp_port,
+        dsp_meters: state.meters().is_watched(client_id)
+            && client.as_ref().is_some_and(|c| c.dsp.supported),
         dsp: client.and_then(|c| c.dsp.config()),
         dsp_reserve_ms: buffer.reserve_ms(),
     }
@@ -1201,6 +1216,13 @@ async fn handle_client_msg(
             if ctx.state.report_client_dsp(ctx.client_id, &report) {
                 ctx.buffer.set_processing_latency(report.latency_us);
             }
+        }
+        MessageType::DspMeters => {
+            ctx.state.meters().publish(
+                ctx.client_id,
+                &DspMeters::decode(payload)?,
+                sonium_sync::time_provider::now_us(),
+            );
         }
         MessageType::AnnouncementControl => {
             let control = AnnouncementControlV1::decode(payload)?;
@@ -2063,6 +2085,23 @@ mod tests {
             let settings = next(client).await;
             assert_eq!((settings.buffer_ms, settings.dsp_reserve_ms), (206, 6));
         }
+
+        // Measured only while somebody looks, and shown when it is heard.
+        let mut watch = state.meters().watch("new-client");
+        assert!(next(&mut new).await.dsp_meters);
+        let heard = sonium_sync::time_provider::now_us() + 300_000;
+        let meters = sonium_protocol::messages::DspMeters {
+            playout_us: heard,
+            ..Default::default()
+        };
+        new.write_all(&Message::DspMeters(Box::new(meters)).encode())
+            .await
+            .unwrap();
+        let reading = timeout(Duration::from_secs(2), watch.next()).await.unwrap();
+        let wait = reading.due - tokio::time::Instant::now();
+        assert!(wait > Duration::from_millis(100) && wait <= Duration::from_millis(300));
+        drop(watch);
+        assert!(!next(&mut new).await.dsp_meters);
 
         // Switched off while music plays: nobody may hear the buffer move.
         state.set_client_dsp("new-client", false, Default::default());

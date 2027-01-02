@@ -630,6 +630,7 @@ async fn connect_and_run(
                             let delay_us = playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
                             let ready = audio_path.process(&samples, chunk.timestamp.to_micros(), delay_us, now_server);
                             queue_audio(ready, dec.sample_format(), playback_handle.as_ref(), sync_buf.as_mut(), now_server);
+                            send_dsp_meters(&mut audio_path, &ctrl_tx);
                         }
                     }
 
@@ -778,6 +779,7 @@ async fn connect_and_run(
                                     }
                                     let ready = audio_path.process(&samples, ts_us, delay_us, now_server);
                                     queue_audio(ready, dec.sample_format(), playback_handle.as_ref(), Some(&mut *buf), now_server);
+                                    send_dsp_meters(&mut audio_path, &ctrl_tx);
                                     rtp_concealed_packets =
                                         rtp_concealed_packets.saturating_add(1);
                                 }
@@ -793,6 +795,7 @@ async fn connect_and_run(
                             let delay_us = playout_delay_ms(server_buffer_ms, cfg.latency_ms, server_latency_ms) * 1000;
                             let ready = audio_path.process(&samples, chunk.timestamp.to_micros(), delay_us, now_server);
                             queue_audio(ready, dec.sample_format(), playback_handle.as_ref(), sync_buf.as_mut(), now_server);
+                            send_dsp_meters(&mut audio_path, &ctrl_tx);
                         }
                         last_rtp_sequence = Some(sequence);
                         last_rtp_timestamp = Some(timestamp);
@@ -836,6 +839,16 @@ fn send_dsp_report(audio_path: &mut AudioPath, ctrl_tx: &mpsc::Sender<Vec<u8>>) 
         .is_err()
     {
         warn!("Control queue saturated — speaker processing not reported");
+    }
+}
+
+/// Measurements may get lost; the next ones follow soon.
+fn send_dsp_meters(audio_path: &mut AudioPath, ctrl_tx: &mpsc::Sender<Vec<u8>>) {
+    if let Some(meters) = audio_path.take_meters() {
+        // Leave room for the messages that matter.
+        if ctrl_tx.capacity() > ctrl_tx.max_capacity() / 2 {
+            let _ = ctrl_tx.try_send(Message::DspMeters(Box::new(meters)).encode());
+        }
     }
 }
 
