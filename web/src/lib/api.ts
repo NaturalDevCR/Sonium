@@ -107,6 +107,8 @@ export interface Client {
   connected_at:     string;
   protocol_version: number;
   health?:          HealthReport | null;
+  /** Playback (and temporary stream) this client plays instead of its zone's source. */
+  playback_id?:     string | null;
 }
 
 export interface Group {
@@ -163,6 +165,8 @@ export interface Stream {
   metadata?:    StreamMetadata | null;
   eq_bands?:    EqBand[];
   eq_enabled?:  boolean;
+  /** Carries the playback of another application; not selectable as a source. */
+  temporary?: boolean;
 }
 
 export interface ScanResult {
@@ -246,6 +250,9 @@ export type Event =
   | { type: 'group_stream_changed';group_id: string; stream_id: string }
   | { type: 'stream_status';       stream_id: string; status: StreamStatus; recovery?: StreamRecovery | null }
   | { type: 'stream_metadata';     stream_id: string; metadata: StreamMetadata | null }
+  | { type: 'stream_added'; stream: Stream }
+  | { type: 'stream_removed'; stream_id: string }
+  | { type: 'client_playback_changed'; client_id: string; playback_id: string | null }
   | { type: 'heartbeat';           uptime_s: number }
   | { type: 'stream_level';        stream_id: string; rms_db: number }
   | { type: 'stream_eq_changed';   stream_id: string; eq_bands: EqBand[]; enabled: boolean }
@@ -386,6 +393,9 @@ export const api = {
 
   setGroupStream: (group_id: string, stream_id: string) =>
     patch(`/groups/${group_id}/stream`, { stream_id }),
+  /** Return clients from another application's playback to their zone's source. */
+  leavePlayback: (id: string, clientIds: string[]) =>
+    patch(`/playbacks/${id}/clients`, { remove: clientIds }),
 
   // ── Transport ──────────────────────────────────────────────────────────
   transport: () => get<TransportResponse>('/server/transport'),

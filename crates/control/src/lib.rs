@@ -22,6 +22,7 @@ pub mod discovery;
 pub mod media;
 pub mod metadata;
 pub mod persistence;
+pub mod playback;
 pub mod state;
 pub mod system_api;
 pub mod ws;

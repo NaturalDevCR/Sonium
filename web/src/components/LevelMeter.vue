@@ -1,9 +1,13 @@
 <script setup lang="ts">
+import { computed } from 'vue';
+
 const props = defineProps<{ rmsDb: number }>();
 
 const bars = 8;
-const level = Math.max(0, Math.min(1, (props.rmsDb + 90) / 90));
-const activeBars = Math.round(level * bars);
+const activeBars = computed(() => {
+  const level = Math.max(0, Math.min(1, (props.rmsDb + 90) / 90));
+  return Math.round(level * bars);
+});
 </script>
 
 <template>

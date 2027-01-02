@@ -38,6 +38,7 @@ pub fn router(state: AppState) -> Router {
         .route("/groups", get(get_groups))
         .route("/streams", get(get_streams))
         .route("/media", get(get_media))
+        .route("/playbacks", get(get_playbacks))
         .route("/events/ticket", post(post_ws_ticket))
         .layer(middleware::from_fn(require_viewer));
 
@@ -64,6 +65,9 @@ pub fn router(state: AppState) -> Router {
         .route("/groups/:id/stream", patch(patch_group_stream))
         .route("/media/play", post(post_media_play))
         .route("/media/:id", delete(delete_media))
+        .route("/playbacks", post(post_playback))
+        .route("/playbacks/:id", delete(delete_playback))
+        .route("/playbacks/:id/clients", patch(patch_playback_clients))
         .route("/server/transport", get(get_transport))
         .route("/server/transport", patch(patch_transport))
         .route("/discover/scan", get(get_discover_scan))
@@ -562,6 +566,122 @@ async fn delete_media(State(s): State<AppState>, Path(id): Path<String>) -> Resp
         StatusCode::NO_CONTENT.into_response()
     } else {
         (StatusCode::NOT_FOUND, "media not found").into_response()
+    }
+}
+
+// ── Playbacks (music of another application) ──────────────────────────────
+
+async fn get_playbacks(State(s): State<AppState>) -> impl IntoResponse {
+    Json(s.all_playbacks())
+}
+
+#[derive(Deserialize)]
+struct PlaybackBody {
+    url: String,
+    client_ids: Vec<String>,
+    /// Shown as the source of these speakers.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Play the audio at a URL on some speakers until it ends, instead of what
+/// their zone plays. Announcements still play on top of it.
+async fn post_playback(State(s): State<AppState>, Json(body): Json<PlaybackBody>) -> Response {
+    const MAX_NAME_CHARS: usize = 64;
+    if let Err(e) = crate::media::validate_media_url(&body.url) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
+    let name = body.name.as_deref().unwrap_or_default().trim();
+    if name.chars().count() > MAX_NAME_CHARS {
+        let message = format!("name must be at most {MAX_NAME_CHARS} characters long");
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    if body.client_ids.is_empty() {
+        return (StatusCode::BAD_REQUEST, "client_ids is required").into_response();
+    }
+    if let Some(response) = unknown_client(&s, &body.client_ids) {
+        return response;
+    }
+    let mut client_ids: Vec<String> = Vec::new();
+    for client_id in body.client_ids {
+        if !client_ids.contains(&client_id) {
+            client_ids.push(client_id);
+        }
+    }
+
+    let Some(backend) = s.playback_backend() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "playback is not available on this server",
+        )
+            .into_response();
+    };
+    let (respond_to, response) = tokio::sync::oneshot::channel();
+    let request = crate::playback::PlaybackRequest {
+        url: body.url.trim().to_owned(),
+        name: if name.is_empty() { "Playback" } else { name }.to_owned(),
+        client_ids,
+        respond_to,
+    };
+    if backend.send(request).await.is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "playback worker is not running",
+        )
+            .into_response();
+    }
+    match response.await {
+        Ok(Ok(playback)) => (StatusCode::ACCEPTED, Json(playback)).into_response(),
+        Ok(Err(e)) => (StatusCode::UNPROCESSABLE_ENTITY, e).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "playback worker did not respond",
+        )
+            .into_response(),
+    }
+}
+
+fn unknown_client(s: &AppState, client_ids: &[String]) -> Option<Response> {
+    let unknown = client_ids.iter().find(|id| s.get_client(id).is_none())?;
+    Some(
+        (
+            StatusCode::NOT_FOUND,
+            format!("client not found: {unknown}"),
+        )
+            .into_response(),
+    )
+}
+
+#[derive(Deserialize)]
+struct PlaybackClientsBody {
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+/// Add or remove speakers while the others keep playing.
+async fn patch_playback_clients(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PlaybackClientsBody>,
+) -> Response {
+    if let Some(response) = unknown_client(&s, &body.add) {
+        return response;
+    }
+    if s.update_playback_clients(&id, &body.add, &body.remove) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "playback not found").into_response()
+    }
+}
+
+/// Stop a playback; its speakers return to what their zone plays.
+async fn delete_playback(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    if s.end_playback(&id, None) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "playback not found").into_response()
     }
 }
 

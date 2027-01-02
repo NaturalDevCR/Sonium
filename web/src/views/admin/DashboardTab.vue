@@ -9,7 +9,7 @@ onMounted(() => store.loadAll());
 const stats = computed(() => [
   { label: 'Clients Online', value: store.connectedClients.length, total: store.clients.length, icon: 'mdi-speaker', color: 'from-emerald-500/20 to-emerald-500/5', border: 'border-emerald-500/20', text: 'text-emerald-400' },
   { label: 'Groups', value: store.groups.length, icon: 'mdi-speaker-multiple', color: 'from-violet-500/20 to-violet-500/5', border: 'border-violet-500/20', text: 'text-violet-400' },
-  { label: 'Playing', value: store.streams.filter(s => s.status === 'playing').length, total: store.streams.length, icon: 'mdi-play-circle', color: 'from-cyan-500/20 to-cyan-500/5', border: 'border-cyan-500/20', text: 'text-cyan-400' },
+  { label: 'Playing', value: store.allStreams.filter(s => s.status === 'playing').length, total: store.allStreams.length, icon: 'mdi-play-circle', color: 'from-cyan-500/20 to-cyan-500/5', border: 'border-cyan-500/20', text: 'text-cyan-400' },
   { label: 'Uptime', value: fmtUptime(store.uptime), icon: 'mdi-clock-outline', color: 'from-amber-500/20 to-amber-500/5', border: 'border-amber-500/20', text: 'text-amber-400' },
 ]);
 

@@ -70,7 +70,7 @@ pub fn plan(
     let mut by_stream: HashMap<String, Vec<String>> = HashMap::new();
     let mut fallback = Vec::new();
     for cid in client_ids {
-        match state.client_group_stream_id(cid) {
+        match state.client_music_stream_id(cid) {
             Some(sid) => by_stream.entry(sid).or_default().push(cid.clone()),
             None => fallback.push(cid.clone()),
         }
@@ -456,6 +456,9 @@ impl Mixer {
         let mut chunk_samples = self.fmt.frames_for_ms(20.0) * mix.channels;
         let mut pacer = Pacer::new(20, self.buffer_ms);
         let mut synced = false;
+        let mut music_ended = false;
+        // Cleared whenever music arrives: only its first absence is waited out.
+        let mut on_own_clock = false;
 
         loop {
             if self.go.load(Ordering::Acquire) {
@@ -477,10 +480,14 @@ impl Mixer {
             }
 
             let (slot_ts, wait) = pacer.time_until_slot();
-            let stall = Duration::from_millis(u64::from(self.buffer_ms / 2).max(60));
+            let stall = if music_ended || on_own_clock {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(u64::from(self.buffer_ms / 2).max(60))
+            };
             let (ts, mut pcm) = tokio::select! {
                 biased;
-                frame = self.base_rx.recv() => match frame {
+                frame = self.base_rx.recv(), if !music_ended => match frame {
                     Ok(frame) => match self.decode(&frame.wire_bytes) {
                         Some((ts, pcm)) => {
                             if !synced || pcm.len() != chunk_samples {
@@ -491,15 +498,20 @@ impl Mixer {
                                 synced = true;
                             }
                             pacer.advance(ts);
+                            on_own_clock = false;
                             (ts, pcm)
                         }
                         None => continue,
                     },
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        music_ended = true;
+                        continue;
+                    }
                 },
                 // The music stopped: keep the announcement going on its own clock.
-                _ = tokio::time::sleep(wait + stall), if synced => {
+                _ = tokio::time::sleep(wait + stall), if synced || music_ended => {
+                    on_own_clock = true;
                     pacer.advance(slot_ts);
                     (slot_ts, vec![0i16; chunk_samples])
                 }
@@ -591,5 +603,75 @@ mod tests {
         let mut music = vec![i16::MAX; 32];
         mix.process(&mut music);
         assert!(music.iter().all(|s| *s == i16::MAX));
+    }
+
+    /// Play 400 ms of announcement over music that stops right at its start.
+    async fn announcement_over_ending_music(music_disappears: bool) -> Vec<i64> {
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let fmt = SampleFormat::new(48_000, 16, 2);
+        let music = Arc::new(Broadcaster::new("music", 400));
+        let out = Arc::new(Broadcaster::with_buffer("mix", music.buffer.clone()));
+        let mut mixed = out.subscribe();
+        let mixer = Mixer {
+            base_rx: music.subscribe(),
+            decoder: make_decoder("pcm", &make_encoder("pcm", fmt).unwrap().codec_header())
+                .unwrap(),
+            encoder: make_encoder("pcm", fmt).unwrap(),
+            fmt,
+            buffer_ms: 400,
+            params: params(),
+            out,
+            stream_id: "mix".into(),
+            state: state.clone(),
+            go: Arc::new(AtomicBool::new(true)),
+            primed: None,
+        };
+        state.begin_media_routed(
+            MediaSession {
+                id: "m".into(),
+                url: String::new(),
+                client_ids: vec!["a".into()],
+                volume: None,
+                mode: AnnouncementMode::Duck,
+                started_at: chrono::Utc::now(),
+            },
+            vec![("a".into(), "mix".into())],
+            vec![],
+        );
+        for chunk in 0..3 {
+            let ts = sonium_sync::time_provider::now_us() + chunk * 20_000;
+            let pcm = vec![0u8; 960 * 4];
+            let chunk = WireChunk::new(Timestamp::from_micros(ts), pcm);
+            music.publish(Bytes::from(Message::WireChunk(chunk).encode()));
+        }
+        let _music = (!music_disappears).then_some(music);
+        let (_, rest) = mpsc::channel(1);
+        let voice = vec![500; 400 * 48 * 2];
+        tokio::time::timeout(Duration::from_secs(3), mixer.run(voice, rest))
+            .await
+            .expect("the announcement ends in time");
+        let mut timestamps = Vec::new();
+        while let Ok(frame) = mixed.try_recv() {
+            let chunk = WireChunk::decode(&frame.wire_bytes[HEADER_SIZE..]).unwrap();
+            timestamps.push(chunk.timestamp.to_micros());
+        }
+        timestamps
+    }
+
+    #[tokio::test]
+    async fn an_announcement_plays_on_without_gaps_when_the_music_ends() {
+        for music_disappears in [false, true] {
+            let timestamps = announcement_over_ending_music(music_disappears).await;
+            assert!(timestamps.len() >= 20, "cut after {}", timestamps.len());
+            for pair in timestamps.windows(2) {
+                let step = pair[1] - pair[0];
+                assert!((19_000..=21_000).contains(&step), "gap of {step} us");
+            }
+        }
     }
 }

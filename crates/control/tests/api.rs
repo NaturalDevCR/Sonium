@@ -857,3 +857,130 @@ async fn viewers_cannot_publish_metadata() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+// ── Playbacks ─────────────────────────────────────────────────────────────
+
+fn connect(state: &ServerState, id: &str) {
+    let addr: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+    state.client_connected(id, "pi", "Sonium", "linux", "aarch64", addr, 2);
+}
+
+/// An audio server that has audio for everything right away.
+fn playback_backend(state: &Arc<ServerState>) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    state.set_playback_backend(tx);
+    let state = state.clone();
+    tokio::spawn(async move {
+        while let Some(req) = rx.recv().await {
+            let req: sonium_control::playback::PlaybackRequest = req;
+            let playback = state.prepare_playback(sonium_control::playback::NewPlayback {
+                id: "play-1".into(),
+                name: req.name,
+                url: req.url,
+                client_ids: req.client_ids,
+                codec: "opus".into(),
+                format: "48000:16:2".into(),
+                buffer_ms: 1000,
+                chunk_ms: 20,
+            });
+            state.start_playback("play-1", std::time::Duration::ZERO);
+            let _ = req.respond_to.send(Ok(playback));
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_playback_is_started_regrouped_described_and_stopped() {
+    let (app, state, token) = make_app_with_state();
+    connect(&state, "kitchen");
+    connect(&state, "office");
+    playback_backend(&state);
+
+    let body = json!({
+        "url": "http://ma.local:8097/flow.flac", "name": "Music Assistant",
+        "client_ids": ["kitchen", "kitchen"],
+    });
+    let resp = app
+        .clone()
+        .oneshot(post_json("/playbacks", body, &token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(json_body(resp.into_body()).await["id"], "play-1");
+
+    let change = json!({"add": ["office"], "remove": ["kitchen"]});
+    let uri = "/playbacks/play-1/clients";
+    let resp = app.clone().oneshot(patch_json(uri, change, &token));
+    assert_eq!(resp.await.unwrap().status(), StatusCode::NO_CONTENT);
+    let resp = app.clone().oneshot(get("/playbacks", &token)).await;
+    let playbacks = json_body(resp.unwrap().into_body()).await;
+    assert_eq!(playbacks[0]["client_ids"], json!(["office"]));
+    assert_eq!(playbacks[0]["status"], "playing");
+    assert_eq!(playbacks[0]["name"], "Music Assistant");
+
+    let song = json!({"title": "So What"});
+    let uri = "/streams/play-1/metadata";
+    let resp = app.clone().oneshot(put_json(uri, song, &token));
+    assert_eq!(resp.await.unwrap().status(), StatusCode::NO_CONTENT);
+    let resp = app.clone().oneshot(get("/clients", &token)).await;
+    let clients = json_body(resp.unwrap().into_body()).await;
+    let playback_of = |id: &str| {
+        let clients = clients.as_array().unwrap();
+        clients.iter().find(|c| c["id"] == id).unwrap()["playback_id"].clone()
+    };
+    assert_eq!(playback_of("office"), "play-1");
+    assert_eq!(playback_of("kitchen"), Value::Null);
+
+    for expected in [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND] {
+        let resp = app.clone().oneshot(delete("/playbacks/play-1", &token));
+        assert_eq!(resp.await.unwrap().status(), expected);
+    }
+    assert_eq!(state.client_stream_id("office").as_deref(), Some("default"));
+}
+
+#[tokio::test]
+async fn playbacks_reject_unusable_requests() {
+    let (app, state, token) = make_app_with_state();
+    connect(&state, "kitchen");
+    let url = "http://ma.local/a.flac";
+    for (body, expected) in [
+        (
+            json!({"url": "file:///etc/passwd", "client_ids": ["kitchen"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"url": url, "client_ids": []}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"url": url, "client_ids": ["kitchen"], "name": "x".repeat(65)}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"url": url, "client_ids": ["ghost"]}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"url": url, "client_ids": ["kitchen"]}),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(post_json("/playbacks", body.clone(), &token));
+        assert_eq!(resp.await.unwrap().status(), expected, "{body}");
+    }
+    playback_backend(&state);
+    let body = json!({"url": url, "client_ids": ["kitchen"]});
+    app.clone()
+        .oneshot(post_json("/playbacks", body, &token))
+        .await
+        .unwrap();
+    for (id, add) in [("nope", "kitchen"), ("play-1", "ghost")] {
+        let uri = format!("/playbacks/{id}/clients");
+        let resp = app
+            .clone()
+            .oneshot(patch_json(&uri, json!({"add": [add]}), &token));
+        assert_eq!(resp.await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+}

@@ -6,6 +6,7 @@ mod encoder;
 mod media;
 mod metrics;
 mod nack_router;
+mod playback;
 mod session;
 mod streamreader;
 
@@ -270,6 +271,12 @@ async fn main() -> anyhow::Result<()> {
 
     // ── One-shot media worker (announcements / TTS / play_media) ─────────
     state.set_media_backend(media::spawn_worker(
+        registry.clone(),
+        state.clone(),
+        cfg.clone(),
+    ));
+
+    state.set_playback_backend(playback::spawn_worker(
         registry.clone(),
         state.clone(),
         cfg.clone(),

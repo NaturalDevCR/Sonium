@@ -28,6 +28,7 @@ use crate::announcements::{
 use crate::media::{MediaSession, PlayMediaRequest};
 use crate::metadata::StreamMetadata;
 use crate::persistence::{PersistedClient, PersistedGroup, PersistedStream, PersistenceStore};
+use crate::playback::{NewPlayback, Playback, PlaybackEntry, PlaybackRequest};
 use crate::ws::EventBus;
 use sonium_common::config::validate_client_id;
 use sonium_common::SoniumError;
@@ -91,6 +92,9 @@ pub struct ClientInfo {
     /// Last known NTP clock offset (ms) from health reports — used for group sync.
     #[serde(skip)]
     pub last_clock_offset_ms: Option<i32>,
+    /// Playback this client plays instead of its group's stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_id: Option<String>,
 }
 
 impl ClientInfo {
@@ -151,6 +155,9 @@ pub struct StreamInfo {
     /// Whether the EQ is enabled for this stream.
     #[serde(default)]
     pub eq_enabled: bool,
+    /// Carries a playback and disappears with it; not selectable as a source.
+    #[serde(default)]
+    pub temporary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +227,9 @@ pub struct ServerState {
     media: RwLock<MediaState>,
     /// Channel to the audio server's media worker (set at startup).
     media_backend: parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<PlayMediaRequest>>>,
+    /// Playbacks by ID. Lock before `clients`, whose `playback_id` is the route.
+    playbacks: Mutex<HashMap<String, PlaybackEntry>>,
+    playback_backend: Mutex<Option<tokio::sync::mpsc::Sender<PlaybackRequest>>>,
 }
 
 /// Runtime-only one-shot media state (never persisted).
@@ -293,6 +303,7 @@ impl ServerState {
                     metadata: None,
                     eq_bands: ps.eq_bands.clone(),
                     eq_enabled: ps.eq_enabled,
+                    temporary: false,
                 },
             );
         }
@@ -317,6 +328,7 @@ impl ServerState {
                     metadata: None,
                     eq_bands: vec![],
                     eq_enabled: true,
+                    temporary: false,
                 },
             );
         }
@@ -365,6 +377,7 @@ impl ServerState {
                                 observability_enabled: c.observability_enabled,
                                 health: None,
                                 last_clock_offset_ms: None,
+                                playback_id: None,
                             },
                         )
                     })
@@ -391,6 +404,8 @@ impl ServerState {
             metadata_follows: Mutex::new(HashMap::new()),
             media: RwLock::new(MediaState::default()),
             media_backend: parking_lot::Mutex::new(None),
+            playbacks: Mutex::new(HashMap::new()),
+            playback_backend: Mutex::new(None),
         }
     }
 
@@ -495,6 +510,7 @@ impl ServerState {
             .streams
             .read()
             .values()
+            .filter(|s| !s.temporary)
             .map(|s| PersistedStream {
                 id: s.id.clone(),
                 eq_bands: s.eq_bands.clone(),
@@ -590,6 +606,7 @@ impl ServerState {
             // The live registry already contains every retained startup entry.
             // Once an entry is evicted or explicitly deleted, its old snapshot
             // must not remain as a second restoration source.
+            let playback_id = existing.as_ref().and_then(|c| c.playback_id.clone());
             let (volume, muted, latency_ms, group_id, display_name, observability_enabled) =
                 if let Some(client) = existing {
                     (
@@ -624,6 +641,7 @@ impl ServerState {
                 observability_enabled,
                 health: None,
                 last_clock_offset_ms: None,
+                playback_id,
             };
             clients.insert(id.clone(), info.clone());
             (info, evicted)
@@ -662,6 +680,7 @@ impl ServerState {
         }
 
         if let Some(evicted) = evicted {
+            self.release_playback_clients(std::slice::from_ref(&evicted.id));
             self.events.emit(crate::ws::Event::ClientDeleted {
                 client_id: evicted.id.clone(),
             });
@@ -727,6 +746,7 @@ impl ServerState {
             }
             clients.remove(client_id).expect("client was checked above")
         };
+        self.release_playback_clients(std::slice::from_ref(&info.id));
         // Remove from its group.
         if let Some(g) = self.groups.write().get_mut(&info.group_id) {
             g.client_ids.retain(|id| id != client_id);
@@ -1013,16 +1033,17 @@ impl ServerState {
     /// Change which stream a group is playing.
     pub fn set_group_stream(&self, group_id: &str, stream_id: &str) -> bool {
         let mut groups = self.groups.write();
-        if !self.streams.read().contains_key(stream_id) {
+        if !matches!(self.streams.read().get(stream_id), Some(s) if !s.temporary) {
             return false;
         }
         if let Some(g) = groups.get_mut(group_id) {
             g.stream_id = stream_id.into();
             let members = g.client_ids.clone();
             drop(groups);
-            // Picking a source explicitly interrupts any announcement/media
-            // playing on this group.
+            // Picking a source explicitly interrupts any announcement or
+            // playback on this group.
             self.release_media_clients(&members);
+            self.release_playback_clients(&members);
             self.events.emit(crate::ws::Event::GroupStreamChanged {
                 group_id: group_id.into(),
                 stream_id: stream_id.into(),
@@ -1285,6 +1306,15 @@ impl ServerState {
         if let Some(route) = self.media.read().overrides.get(client_id) {
             return Some(route.stream_id.clone());
         }
+        self.client_music_stream_id(client_id)
+    }
+
+    /// The music of a client, ignoring announcements: its playback, else the
+    /// stream of its group.
+    pub fn client_music_stream_id(&self, client_id: &str) -> Option<String> {
+        if let Some(playback_id) = &self.clients.read().get(client_id)?.playback_id {
+            return Some(playback_id.clone());
+        }
         self.client_group_stream_id(client_id)
     }
 
@@ -1475,6 +1505,196 @@ impl ServerState {
         self.media.read().sessions.values().cloned().collect()
     }
 
+    // ── Playbacks ─────────────────────────────────────────────────────────
+
+    /// Install the audio server's playback worker channel.
+    pub fn set_playback_backend(&self, tx: tokio::sync::mpsc::Sender<PlaybackRequest>) {
+        *self.playback_backend.lock() = Some(tx);
+    }
+
+    pub fn playback_backend(&self) -> Option<tokio::sync::mpsc::Sender<PlaybackRequest>> {
+        self.playback_backend.lock().clone()
+    }
+
+    /// Register a playback that has no audio yet. Its speakers keep playing
+    /// what they do until [`start_playback`][Self::start_playback].
+    pub fn prepare_playback(&self, new: NewPlayback) -> Playback {
+        let stream = StreamInfo {
+            id: new.id.clone(),
+            display_name: Some(new.name.clone()),
+            codec: new.codec,
+            format: new.format,
+            source: new.url.clone(),
+            buffer_ms: new.buffer_ms,
+            buffer_ms_overridden: false,
+            chunk_ms: new.chunk_ms,
+            chunk_ms_overridden: false,
+            idle_timeout_ms: None,
+            silence_on_idle: false,
+            status: StreamStatus::Idle,
+            recovery: None,
+            metadata: None,
+            eq_bands: vec![],
+            eq_enabled: false,
+            temporary: true,
+        };
+        self.streams.write().insert(new.id.clone(), stream.clone());
+        let entry = PlaybackEntry {
+            name: new.name,
+            url: new.url,
+            client_ids: new.client_ids,
+            heard_from: None,
+        };
+        let playback = entry.snapshot(&new.id);
+        {
+            let mut playbacks = self.playbacks.lock();
+            // An older playback that has no audio yet must not take the
+            // speakers back when it finally does.
+            for other in playbacks.values_mut() {
+                if other.heard_from.is_none() {
+                    other.client_ids.retain(|c| !entry.client_ids.contains(c));
+                }
+            }
+            playbacks.insert(new.id, entry);
+        }
+        self.events.emit(crate::ws::Event::StreamAdded { stream });
+        playback
+    }
+
+    /// Move the speakers of a prepared playback to it. `heard_in` is how long
+    /// it takes until they play the first sample. `false` if nobody is left.
+    pub fn start_playback(&self, id: &str, heard_in: std::time::Duration) -> bool {
+        let mut playbacks = self.playbacks.lock();
+        let Some(entry) = playbacks.get_mut(id).filter(|e| !e.client_ids.is_empty()) else {
+            return false;
+        };
+        entry.heard_from = Some(std::time::Instant::now() + heard_in);
+        let client_ids = entry.client_ids.clone();
+        let playback = entry.snapshot(id);
+        self.route_playback_clients(&mut playbacks, &client_ids, Some(id));
+        drop(playbacks);
+        self.set_stream_status(id, StreamStatus::Playing);
+        self.events
+            .emit(crate::ws::Event::PlaybackStarted { playback });
+        true
+    }
+
+    /// Add and remove speakers without interrupting the others. Returns
+    /// `false` if the playback does not exist.
+    pub fn update_playback_clients(&self, id: &str, add: &[String], remove: &[String]) -> bool {
+        let mut playbacks = self.playbacks.lock();
+        let Some(entry) = playbacks.get_mut(id) else {
+            return false;
+        };
+        let playing = entry.heard_from.is_some();
+        entry.client_ids.retain(|c| !remove.contains(c));
+        for client_id in add {
+            if !entry.client_ids.contains(client_id) {
+                entry.client_ids.push(client_id.clone());
+            }
+        }
+        if playing {
+            let leaving = self.clients_on_playback(id, remove);
+            self.route_playback_clients(&mut playbacks, &leaving, None);
+            self.route_playback_clients(&mut playbacks, add, Some(id));
+        }
+        true
+    }
+
+    /// Stop any playback on these clients, e.g. because the user picked a
+    /// source. A playback ends once it has no clients left.
+    pub fn release_playback_clients(&self, client_ids: &[String]) {
+        let mut playbacks = self.playbacks.lock();
+        for entry in playbacks.values_mut() {
+            entry.client_ids.retain(|c| !client_ids.contains(c));
+        }
+        self.route_playback_clients(&mut playbacks, client_ids, None);
+    }
+
+    /// End a playback; its clients return to their group's stream.
+    pub fn end_playback(&self, id: &str, error: Option<String>) -> bool {
+        let mut playbacks = self.playbacks.lock();
+        let Some(entry) = playbacks.remove(id) else {
+            return false;
+        };
+        // First, so the clients returning to their group are seen as part of
+        // the end and not as leaving on their own.
+        self.events.emit(crate::ws::Event::PlaybackFinished {
+            playback_id: id.into(),
+            error,
+        });
+        let leaving = self.clients_on_playback(id, &entry.client_ids);
+        self.route_playback_clients(&mut playbacks, &leaving, None);
+        drop(playbacks);
+        self.unregister_stream(id);
+        self.events.emit(crate::ws::Event::StreamRemoved {
+            stream_id: id.into(),
+        });
+        true
+    }
+
+    /// Number of clients a playback has, or will have once it starts.
+    pub fn playback_client_count(&self, id: &str) -> usize {
+        self.playbacks
+            .lock()
+            .get(id)
+            .map_or(0, |entry| entry.client_ids.len())
+    }
+
+    pub fn all_playbacks(&self) -> Vec<Playback> {
+        self.playbacks
+            .lock()
+            .iter()
+            .map(|(id, entry)| entry.snapshot(id))
+            .collect()
+    }
+
+    fn clients_on_playback(&self, id: &str, client_ids: &[String]) -> Vec<String> {
+        let clients = self.clients.read();
+        client_ids
+            .iter()
+            .filter(|c| {
+                clients
+                    .get(*c)
+                    .is_some_and(|c| c.playback_id.as_deref() == Some(id))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Route clients to a playback or back to their group, and take them out
+    /// of the playbacks they leave.
+    fn route_playback_clients(
+        &self,
+        playbacks: &mut HashMap<String, PlaybackEntry>,
+        client_ids: &[String],
+        playback_id: Option<&str>,
+    ) {
+        for (id, entry) in playbacks.iter_mut() {
+            if playback_id.is_some() && playback_id != Some(id) {
+                entry.client_ids.retain(|c| !client_ids.contains(c));
+            }
+        }
+        let mut changed = Vec::new();
+        {
+            let mut clients = self.clients.write();
+            for client_id in client_ids {
+                if let Some(client) = clients.get_mut(client_id) {
+                    if client.playback_id.as_deref() != playback_id {
+                        client.playback_id = playback_id.map(str::to_owned);
+                        changed.push(client_id.clone());
+                    }
+                }
+            }
+        }
+        for client_id in changed {
+            self.events.emit(crate::ws::Event::ClientPlaybackChanged {
+                client_id,
+                playback_id: playback_id.map(str::to_owned),
+            });
+        }
+    }
+
     /// Register a new stream in the state (idempotent — updates status if already exists).
     #[allow(clippy::too_many_arguments)]
     pub fn register_stream(
@@ -1538,6 +1758,7 @@ impl ServerState {
                     metadata: None,
                     eq_bands,
                     eq_enabled,
+                    temporary: false,
                 }
             });
     }
@@ -1717,6 +1938,176 @@ mod tests {
         assert!(s.set_group_stream("default", "default"));
         assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
         assert_eq!(s.media_client_count("m1"), 0);
+    }
+
+    fn prepare(s: &ServerState, id: &str, clients: &[&str]) {
+        s.prepare_playback(NewPlayback {
+            id: id.into(),
+            name: "Music Assistant".into(),
+            url: "http://ma.local/flow.flac".into(),
+            client_ids: clients.iter().map(|c| c.to_string()).collect(),
+            codec: "opus".into(),
+            format: "48000:16:2".into(),
+            buffer_ms: 1000,
+            chunk_ms: 20,
+        });
+    }
+
+    fn play(s: &ServerState, id: &str, clients: &[&str]) {
+        prepare(s, id, clients);
+        assert!(s.start_playback(id, std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn a_playback_replaces_the_zone_source_until_it_ends() {
+        let s = state();
+        connect(&s, "a");
+        connect(&s, "b");
+        prepare(&s, "play-1", &["a"]);
+        // Nothing changes for the listeners until there is audio.
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+
+        s.start_playback("play-1", std::time::Duration::ZERO);
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-1"));
+        assert_eq!(s.client_stream_id("b").as_deref(), Some("default"));
+        assert_eq!(s.client_group_stream_id("a").as_deref(), Some("default"));
+
+        assert!(s.end_playback("play-1", None));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+        assert!(s.all_playbacks().is_empty());
+        assert!(!s.all_streams().iter().any(|stream| stream.id == "play-1"));
+        assert!(!s.end_playback("play-1", None));
+    }
+
+    #[test]
+    fn an_announcement_returns_to_the_playback_it_interrupted() {
+        let s = state();
+        connect(&s, "a");
+        play(&s, "play-1", &["a"]);
+        s.begin_media(media("doorbell", &["a"], Some(60)));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("doorbell"));
+        assert_eq!(s.client_music_stream_id("a").as_deref(), Some("play-1"));
+
+        s.end_media("doorbell");
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-1"));
+        assert_eq!(s.playback_client_count("play-1"), 1);
+    }
+
+    #[test]
+    fn speakers_join_and_leave_a_running_playback() {
+        let s = state();
+        for id in ["a", "b", "c"] {
+            connect(&s, id);
+        }
+        play(&s, "play-1", &["a", "b"]);
+        let ids = |ids: &[&str]| ids.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+
+        assert!(s.update_playback_clients("play-1", &ids(&["c"]), &ids(&["a"])));
+        assert_eq!(s.all_playbacks()[0].client_ids, ids(&["b", "c"]));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+        assert_eq!(s.client_stream_id("c").as_deref(), Some("play-1"));
+        assert!(!s.update_playback_clients("nope", &ids(&["a"]), &[]));
+    }
+
+    #[test]
+    fn a_newer_playback_takes_over_even_if_the_older_one_is_slower_to_start() {
+        let s = state();
+        connect(&s, "a");
+        prepare(&s, "slow", &["a"]);
+        prepare(&s, "newer", &["a"]);
+        assert!(s.start_playback("newer", std::time::Duration::ZERO));
+        assert_eq!(s.playback_client_count("slow"), 0);
+        s.start_playback("slow", std::time::Duration::ZERO);
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn a_running_playback_keeps_its_speakers_until_the_next_one_has_audio() {
+        let s = state();
+        connect(&s, "a");
+        play(&s, "play-1", &["a"]);
+        prepare(&s, "play-2", &["a"]);
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-1"));
+        s.start_playback("play-2", std::time::Duration::ZERO);
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-2"));
+        assert_eq!(s.playback_client_count("play-1"), 0);
+        // The old one ends afterwards and must not take the speaker along.
+        s.end_playback("play-1", None);
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-2"));
+    }
+
+    /// So that applications can tell an end from a speaker that left.
+    #[test]
+    fn the_end_of_a_playback_is_announced_before_its_speakers_return() {
+        let s = state();
+        connect(&s, "a");
+        play(&s, "play-1", &["a"]);
+        let mut events = s.events().subscribe();
+        s.end_playback("play-1", None);
+        let mut order = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                crate::ws::Event::PlaybackFinished { .. } => order.push("finished"),
+                crate::ws::Event::ClientPlaybackChanged { .. } => order.push("returned"),
+                crate::ws::Event::StreamRemoved { .. } => order.push("removed"),
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["finished", "returned", "removed"]);
+    }
+
+    #[test]
+    fn selecting_a_group_source_or_deleting_the_speaker_ends_its_playback() {
+        let s = state();
+        connect(&s, "a");
+        connect(&s, "b");
+        play(&s, "play-1", &["a", "b"]);
+        s.client_disconnected("b");
+        assert!(s.delete_client("b"));
+        assert_eq!(s.playback_client_count("play-1"), 1);
+
+        assert!(s.set_group_stream("default", "default"));
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+        assert_eq!(s.playback_client_count("play-1"), 0);
+    }
+
+    #[test]
+    fn a_speaker_that_reconnects_rejoins_the_playback() {
+        let s = state();
+        connect(&s, "a");
+        play(&s, "play-1", &["a"]);
+        s.client_disconnected("a");
+        connect(&s, "a");
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("play-1"));
+    }
+
+    #[test]
+    fn a_playback_stream_cannot_be_picked_as_a_zone_source_nor_is_it_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistence = Arc::new(PersistenceStore::new(dir.path()));
+        let s = ServerState::new(
+            Arc::new(EventBus::new()),
+            Some(persistence.clone()),
+            vec![],
+            vec![],
+        );
+        connect(&s, "a");
+        play(&s, "play-1", &["a"]);
+        assert!(!s.set_group_stream("default", "play-1"));
+        s.set_volume("a", 40, false);
+        assert!(!persistence.load().2.iter().any(|st| st.id == "play-1"));
+    }
+
+    #[test]
+    fn elapsed_time_counts_what_listeners_have_heard() {
+        let s = state();
+        connect(&s, "a");
+        prepare(&s, "play-1", &["a"]);
+        assert_eq!(s.all_playbacks()[0].elapsed_ms, None);
+        s.start_playback("play-1", std::time::Duration::from_secs(60));
+        // The first sample is still on its way through the buffers.
+        let elapsed = s.all_playbacks()[0].elapsed_ms.unwrap();
+        assert!((-60_000..-59_000).contains(&elapsed), "{elapsed}");
     }
 
     #[test]

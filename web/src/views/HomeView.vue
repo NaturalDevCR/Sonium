@@ -20,7 +20,7 @@ onUnmounted(() => store.stopLiveUpdates());
 const stats = computed(() => [
   { label: 'Clients', value: store.connectedClients.length, total: store.clients.length, icon: 'mdi-speaker', color: 'text-emerald-400', bg: 'from-emerald-500/10 to-emerald-500/5', border: 'border-emerald-500/20' },
   { label: 'Groups', value: store.groups.length, icon: 'mdi-speaker-multiple', color: 'text-violet-400', bg: 'from-violet-500/10 to-violet-500/5', border: 'border-violet-500/20' },
-  { label: 'Playing', value: store.streams.filter(s => s.status === 'playing').length, total: store.streams.length, icon: 'mdi-play-circle', color: 'text-cyan-400', bg: 'from-cyan-500/10 to-cyan-500/5', border: 'border-cyan-500/20' },
+  { label: 'Playing', value: store.allStreams.filter(s => s.status === 'playing').length, total: store.allStreams.length, icon: 'mdi-play-circle', color: 'text-cyan-400', bg: 'from-cyan-500/10 to-cyan-500/5', border: 'border-cyan-500/20' },
   { label: 'Uptime', value: fmtUptime(store.uptime), icon: 'mdi-clock-outline', color: 'text-amber-400', bg: 'from-amber-500/10 to-amber-500/5', border: 'border-amber-500/20' },
 ]);
 
@@ -37,7 +37,7 @@ const groupedClients = computed(() =>
   store.groups.map(g => ({
     group: g,
     clients: g.client_ids.map(id => store.clientsById[id]).filter(Boolean),
-    stream: store.streamsById[g.stream_id],
+    stream: store.zoneStream(g),
   })),
 );
 
@@ -167,6 +167,19 @@ async function createGroup() {
             class="mt-3"
           />
 
+          <!-- Another application plays here instead of the zone's source -->
+          <div v-if="stream?.temporary" class="mt-3 flex items-center gap-2 text-[11px] text-violet-300">
+            <span class="mdi mdi-cast-audio text-sm"></span>
+            <span class="truncate">Played by {{ stream.display_name }}</span>
+            <button
+              v-if="auth.isOperator"
+              class="ml-auto shrink-0 text-slate-400 hover:text-white transition-colors"
+              @click="api.leavePlayback(stream.id, group.client_ids)"
+            >
+              Back to zone source
+            </button>
+          </div>
+
           <!-- Stream selector -->
           <div v-if="auth.isOperator" class="mt-3 flex items-center gap-2">
             <span class="mdi mdi-music-box text-slate-500 text-sm"></span>
@@ -212,6 +225,12 @@ async function createGroup() {
                 <span class="text-sm font-medium text-slate-200 truncate">{{ client.hostname }}</span>
                 <span v-if="client.latency_ms" class="text-[10px] text-slate-500 font-mono">+{{ client.latency_ms }}ms</span>
                 <span v-if="client.status !== 'connected'" class="text-[10px] text-slate-600 italic">offline</span>
+                <span
+                  v-else-if="client.playback_id && client.playback_id !== stream?.id"
+                  class="text-[10px] text-violet-300 truncate"
+                >
+                  {{ store.playbackStreams[client.playback_id]?.metadata?.title || store.playbackStreams[client.playback_id]?.display_name }}
+                </span>
               </div>
               <div class="flex items-center gap-2 shrink-0">
                 <HealthStatus v-if="client.status === 'connected'" :health="client.health" />

@@ -9,6 +9,7 @@
 use bytes::Bytes;
 use std::process::Stdio;
 use std::sync::Arc;
+use tokio::io::AsyncRead;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
@@ -36,7 +37,7 @@ const LEAD_IN_MS: u64 = 300;
 const TAIL_MARGIN_MS: u64 = 300;
 /// Give up if the source produces no audio at all for this long.
 const FIRST_AUDIO_TIMEOUT: Duration = Duration::from_secs(20);
-/// Give up if an already-playing source stalls for this long.
+/// Give up if an already-playing announcement stalls for this long.
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Spawn the media worker and return the request channel for
@@ -103,7 +104,7 @@ fn dispatch(
 
 /// Codec and format for the temporary stream: reuse the first target's
 /// current stream settings so decoders stay the same, else Opus 48 kHz.
-fn media_codec(
+pub(crate) fn media_codec(
     state: &ServerState,
     cfg: &ServerConfig,
     client_ids: &[String],
@@ -176,11 +177,22 @@ fn start(
     let state = state.clone();
     let pending = session.clone();
     tokio::spawn(async move {
-        if let Err(e) = play(
-            &url, pending, encoder, fmt, chunk_ms, buffer_ms, &bc, &state,
-        )
-        .await
-        {
+        let output = Output {
+            encoder,
+            fmt,
+            chunk_ms,
+            bc: &bc,
+        };
+        let audience = Audience {
+            stall_timeout: STALL_TIMEOUT,
+            start: &|_| {
+                state.begin_media(pending.clone());
+                true
+            },
+            wanted: &|started| !started || state.media_client_count(&id) > 0,
+            level: &|_| {},
+        };
+        if let Err(e) = play_url(&url, &id, output, audience).await {
             warn!(media = %id, "Media playback failed: {e}");
         }
         state.end_media(&id);
@@ -191,37 +203,34 @@ fn start(
     Ok(session)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn play(
+/// Where the audio goes.
+pub(crate) struct Output<'a> {
+    pub encoder: Box<dyn sonium_codec::Encoder + Send>,
+    pub fmt: SampleFormat,
+    pub chunk_ms: u32,
+    pub bc: &'a Broadcaster,
+}
+
+/// Who listens: how the speakers are switched over, and until when.
+pub(crate) struct Audience<'a> {
+    /// Give up if an already-playing source stalls for this long.
+    pub stall_timeout: Duration,
+    /// Called once there is audio, with the time until listeners hear it.
+    /// Returns `false` if nobody is left to listen.
+    pub start: &'a (dyn Fn(Duration) -> bool + Send + Sync),
+    /// Whether anybody still listens, before and after the start.
+    pub wanted: &'a (dyn Fn(bool) -> bool + Send + Sync),
+    /// Receives the PCM of every chunk, to measure its level.
+    pub level: &'a (dyn Fn(&[i16]) + Send + Sync),
+}
+
+/// Decode a URL with ffmpeg and play it to its end.
+pub(crate) async fn play_url(
     url: &str,
-    session: MediaSession,
-    mut encoder: Box<dyn sonium_codec::Encoder + Send>,
-    fmt: SampleFormat,
-    chunk_ms: u32,
-    buffer_ms: u32,
-    bc: &Broadcaster,
-    state: &ServerState,
+    id: &str,
+    output: Output<'_>,
+    audience: Audience<'_>,
 ) -> anyhow::Result<()> {
-    let frame_samples = fmt.frames_for_ms(f64::from(chunk_ms)) * fmt.channels as usize;
-    let mut pcm_buf = vec![0u8; frame_samples * 2];
-    let silence = vec![0i16; frame_samples];
-    let mut enc_buf = Vec::new();
-    let mut pacer = Pacer::new(chunk_ms, buffer_ms);
-
-    let publish = |encoder: &mut Box<dyn sonium_codec::Encoder + Send>,
-                   enc_buf: &mut Vec<u8>,
-                   pcm: &[i16],
-                   ts_us: i64|
-     -> anyhow::Result<()> {
-        enc_buf.clear();
-        encoder
-            .encode(pcm, enc_buf)
-            .map_err(|e| anyhow::anyhow!("encode: {e}"))?;
-        let chunk = WireChunk::new(Timestamp::from_micros(ts_us), enc_buf.clone());
-        bc.publish(Bytes::from(Message::WireChunk(chunk).encode()));
-        Ok(())
-    };
-
     // ffmpeg decodes any common format (mp3, wav, flac, ogg, aac, HLS...) to
     // raw PCM. Only network protocols are allowed so a URL cannot read local
     // files through playlists or special ffmpeg protocols.
@@ -237,9 +246,9 @@ async fn play(
             url,
             "-vn",
             "-ac",
-            &fmt.channels.to_string(),
+            &output.fmt.channels.to_string(),
             "-ar",
-            &fmt.rate.to_string(),
+            &output.fmt.rate.to_string(),
             "-f",
             "s16le",
             "-",
@@ -250,130 +259,152 @@ async fn play(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("cannot start ffmpeg (is it installed?): {e}"))?;
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("ffmpeg has no stdout"))?;
     let stderr_task = tokio::spawn(drain_tail(child.stderr.take(), 4096));
 
-    let media_id = session.id.clone();
-    let media_id = media_id.as_str();
-    let still_wanted = || state.media_client_count(media_id) > 0;
-    let mut filled = 0usize;
-
-    // Wait for the first decoded audio *before* switching any client, so a
-    // broken URL or slow TTS generation never interrupts what is playing.
-    let first = tokio::time::timeout(
-        FIRST_AUDIO_TIMEOUT,
-        read_pcm_frame(&mut stdout, &mut pcm_buf, &mut filled, None),
-    )
-    .await;
-    let first_ok = matches!(first, Ok(FrameRead::Frame));
-    if !first_ok {
-        let _ = child.kill().await;
-        let stderr = stderr_task.await.unwrap_or_default();
-        let stderr = String::from_utf8_lossy(&stderr);
-        let reason = match first {
-            Err(_) => "timed out waiting for audio".to_owned(),
-            Ok(_) if stderr.trim().is_empty() => "no audio decoded".to_owned(),
-            Ok(_) => stderr.trim().to_owned(),
-        };
-        anyhow::bail!("{url}: {reason}");
-    }
-    let mut pending_frame = Some(pcm_buf.clone());
-
-    state.begin_media(session.clone());
-
-    // Lead-in silence while clients switch over and re-open their output.
-    let lead_in_chunks = LEAD_IN_MS.div_ceil(u64::from(chunk_ms));
-    for _ in 0..lead_in_chunks {
-        let ts = pacer.wait_for_slot().await;
-        publish(&mut encoder, &mut enc_buf, &silence, ts)?;
-    }
-
-    let mut last_audio = Instant::now();
-    let mut frames = 0u64;
-    let mut stopped_early = false;
-
-    loop {
-        if !still_wanted() {
-            stopped_early = true;
-            break;
-        }
-        if let Some(frame) = pending_frame.take() {
-            frames += 1;
-            let pcm: Vec<i16> = frame
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| i16::from_le_bytes(*c))
-                .collect();
-            let ts = pacer.wait_for_slot().await;
-            publish(&mut encoder, &mut enc_buf, &pcm, ts)?;
-            continue;
-        }
-        let (slot_ts, wait) = pacer.time_until_slot();
-        // Give a late read a little grace before filling the slot with
-        // silence (the slot stays on the timeline either way).
-        let grace = Duration::from_millis(50);
-        tokio::select! {
-            biased;
-            read = read_pcm_frame(&mut stdout, &mut pcm_buf, &mut filled, None) => match read {
-                FrameRead::Frame => {
-                    last_audio = Instant::now();
-                    frames += 1;
-                    let pcm: Vec<i16> = pcm_buf
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| i16::from_le_bytes(*c))
-                        .collect();
-                    let ts = pacer.wait_for_slot().await;
-                    publish(&mut encoder, &mut enc_buf, &pcm, ts)?;
-                }
-                FrameRead::Eof | FrameRead::Idle => break,
-                FrameRead::Error(e) => {
-                    warn!(media = %media_id, "Media read error: {e}");
-                    break;
-                }
-            },
-            _ = tokio::time::sleep(wait + grace) => {
-                let waited = last_audio.elapsed();
-                if waited > STALL_TIMEOUT {
-                    warn!(media = %media_id, waited_ms = waited.as_millis(), "Media source stalled; giving up");
-                    break;
-                }
-                pacer.advance(slot_ts);
-                publish(&mut encoder, &mut enc_buf, &silence, slot_ts)?;
-            }
-        }
-    }
+    let result = play_pcm(stdout, id, output, audience).await;
 
     let _ = child.kill().await;
     let stderr = stderr_task.await.unwrap_or_default();
     let stderr = String::from_utf8_lossy(&stderr);
     let stderr = stderr.trim();
     if !stderr.is_empty() {
-        debug!(media = %media_id, stderr, "ffmpeg reported");
+        debug!(media = %id, stderr, "ffmpeg reported");
     }
+    match result {
+        Err(_) if !stderr.is_empty() => Err(anyhow::anyhow!("{url}: {stderr}")),
+        Err(e) => Err(anyhow::anyhow!("{url}: {e}")),
+        Ok(()) => Ok(()),
+    }
+}
+
+/// Play raw PCM in real time until it ends or nobody listens any more.
+pub(crate) async fn play_pcm(
+    mut pcm: impl AsyncRead + Unpin,
+    id: &str,
+    output: Output<'_>,
+    audience: Audience<'_>,
+) -> anyhow::Result<()> {
+    let Output {
+        mut encoder,
+        fmt,
+        chunk_ms,
+        bc,
+    } = output;
+    let buffer_ms = bc.buffer.ms();
+    let frame_samples = fmt.frames_for_ms(f64::from(chunk_ms)) * fmt.channels as usize;
+    let mut pcm_buf = vec![0u8; frame_samples * 2];
+    let silence = vec![0i16; frame_samples];
+    let mut enc_buf = Vec::new();
+    let mut pacer = Pacer::new(chunk_ms, buffer_ms);
+    let mut filled = 0usize;
+
+    let mut publish = |pcm: &[i16], ts_us: i64| -> anyhow::Result<()> {
+        enc_buf.clear();
+        encoder
+            .encode(pcm, &mut enc_buf)
+            .map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+        let chunk = WireChunk::new(Timestamp::from_micros(ts_us), enc_buf.clone());
+        bc.publish(Bytes::from(Message::WireChunk(chunk).encode()));
+        Ok(())
+    };
+
+    // Wait for the first decoded audio *before* switching any client, so a
+    // broken URL or slow TTS generation never interrupts what is playing.
+    let given_up = Instant::now() + FIRST_AUDIO_TIMEOUT;
+    loop {
+        if !(audience.wanted)(false) {
+            return Ok(());
+        }
+        let check = Some(Duration::from_millis(250));
+        match read_pcm_frame(&mut pcm, &mut pcm_buf, &mut filled, check).await {
+            FrameRead::Frame => break,
+            FrameRead::Idle if Instant::now() < given_up => {}
+            FrameRead::Idle => anyhow::bail!("timed out waiting for audio"),
+            FrameRead::Eof => anyhow::bail!("no audio decoded"),
+            FrameRead::Error(e) => anyhow::bail!("read error: {e}"),
+        }
+    }
+    let mut pending_frame = Some(pcm_buf.clone());
+
+    // Lead-in silence while clients switch over and re-open their output.
+    let lead_in_chunks = LEAD_IN_MS.div_ceil(u64::from(chunk_ms));
+    let heard_in = lead_in_chunks * u64::from(chunk_ms) + u64::from(buffer_ms);
+    if !(audience.start)(Duration::from_millis(heard_in)) {
+        return Ok(());
+    }
+    for _ in 0..lead_in_chunks {
+        let ts = pacer.wait_for_slot().await;
+        publish(&silence, ts)?;
+    }
+
+    let mut last_audio = Instant::now();
+    let mut frames = 0u64;
+
+    loop {
+        if !(audience.wanted)(true) {
+            return Ok(());
+        }
+        let (slot_ts, wait) = pacer.time_until_slot();
+        if pending_frame.is_none() {
+            // Give a late read a little grace before filling the slot with
+            // silence (the slot stays on the timeline either way).
+            let grace = Duration::from_millis(50);
+            tokio::select! {
+                biased;
+                read = read_pcm_frame(&mut pcm, &mut pcm_buf, &mut filled, None) => match read {
+                    FrameRead::Frame => {
+                        last_audio = Instant::now();
+                        pending_frame = Some(pcm_buf.clone());
+                    }
+                    FrameRead::Eof | FrameRead::Idle => break,
+                    FrameRead::Error(e) => {
+                        warn!(media = %id, "Media read error: {e}");
+                        break;
+                    }
+                },
+                _ = tokio::time::sleep(wait + grace) => {
+                    let waited = last_audio.elapsed();
+                    if waited > audience.stall_timeout {
+                        warn!(media = %id, waited_ms = waited.as_millis(), "Media source stalled; giving up");
+                        break;
+                    }
+                    pacer.advance(slot_ts);
+                    publish(&silence, slot_ts)?;
+                }
+            }
+        }
+        if let Some(frame) = pending_frame.take() {
+            frames += 1;
+            let samples: Vec<i16> = frame
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
+                .collect();
+            let ts = pacer.wait_for_slot().await;
+            publish(&samples, ts)?;
+            (audience.level)(&samples);
+        }
+    }
+
     info!(
-        media = %media_id,
+        media = %id,
         duration_ms = frames * u64::from(chunk_ms),
         "Media decoded"
     );
 
-    if stopped_early {
-        return Ok(());
-    }
-
     // Let the clients play out their buffer before they switch back.
     let tail_chunks = (u64::from(buffer_ms) + TAIL_MARGIN_MS).div_ceil(u64::from(chunk_ms));
     for _ in 0..tail_chunks {
-        if !still_wanted() {
+        if !(audience.wanted)(true) {
             break;
         }
         let ts = pacer.wait_for_slot().await;
-        publish(&mut encoder, &mut enc_buf, &silence, ts)?;
+        publish(&silence, ts)?;
     }
     Ok(())
 }

@@ -42,6 +42,9 @@ class SoniumClient:
     # Active one-shot media (announcement / TTS) playing on this client.
     media_id: Optional[str] = None
     media_url: Optional[str] = None
+    # Playback of another application this client plays instead of its zone's
+    # source; also the id of its stream.
+    playback_id: Optional[str] = None
 
     @property
     def name(self) -> str:
@@ -66,6 +69,7 @@ class SoniumClient:
             arch=d.get("arch", ""),
             remote_addr=d.get("remote_addr", ""),
             health=health,
+            playback_id=d.get("playback_id"),
         )
 
 
@@ -162,3 +166,20 @@ class SoniumData:
     clients: dict[str, SoniumClient] = field(default_factory=dict)
     groups: dict[str, SoniumGroup] = field(default_factory=dict)
     streams: dict[str, SoniumStream] = field(default_factory=dict)
+    # Streams of other applications, by playback. Not selectable as a source.
+    playback_streams: dict[str, SoniumStream] = field(default_factory=dict)
+
+    def stream(self, stream_id: Optional[str]) -> Optional[SoniumStream]:
+        """Any stream, whether it is a source or a playback."""
+        return self.streams.get(stream_id) or self.playback_streams.get(stream_id)
+
+    def client_stream_id(self, client: SoniumClient) -> Optional[str]:
+        """What a client plays, apart from announcements."""
+        group = self.groups.get(client.group_id)
+        return client.playback_id or (group.stream_id if group else None)
+
+    def group_stream_id(self, group: SoniumGroup) -> str:
+        """What a zone plays: a playback all its online clients share, else its source."""
+        clients = [self.clients[cid] for cid in group.client_ids if cid in self.clients]
+        playing = {c.playback_id for c in clients if c.status == "connected"}
+        return (playing.pop() if len(playing) == 1 else None) or group.stream_id

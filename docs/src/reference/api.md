@@ -285,6 +285,41 @@ audio and their buffer have played out. A newer request supersedes an older one
 per client, and `PATCH /api/groups/{id}/stream` interrupts media on that group.
 WebSocket events: `media_started {media}` and `media_finished {media_id, client_ids}`.
 
+## Playbacks (music from other applications)
+
+An application such as Music Assistant can play its own music on any set of
+clients. Unlike one-shot media, a playback is a full source: announcements play
+on top of it, and clients can join or leave without interrupting the others.
+Zones are not changed; when the playback ends, its clients return to the source
+of their group. Writing requires the `operator` or `admin` role (`GET` needs
+`viewer`) and the server must have `ffmpeg` installed.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/playbacks` | Active playbacks |
+| `POST` | `/api/playbacks` | Body `{"url": "http(s)://…", "client_ids": ["…"], "name": "…"?}` → `202` with `{id, name, url, client_ids, status, elapsed_ms}` |
+| `PATCH` | `/api/playbacks/{id}/clients` | Body `{"add": [], "remove": []}` → `204` |
+| `DELETE` | `/api/playbacks/{id}` | Stop it → `204` |
+
+`status` is `starting` until the first audio is decoded; until then the clients
+keep playing what they did, so a failing URL interrupts nothing. `elapsed_ms` is
+how much listeners have heard: `null` while starting, and negative while the
+first audio is still buffered. A client plays one playback at a time: a newer
+one takes it over once it has audio. Choosing a source for a group
+(`PATCH /api/groups/{id}/stream`) takes its clients out of their playback, and a
+playback without clients ends.
+
+The audio travels on a temporary stream with the ID of the playback
+(`"temporary": true` in `GET /api/streams`), which cannot be selected as the
+source of a group. Use `PUT /api/streams/{id}/metadata` to publish what it
+plays. `playback_id` in `GET /api/clients` tells which playback a client plays.
+
+WebSocket events: `stream_added {stream}`, `playback_started {playback}`,
+`client_playback_changed {client_id, playback_id}` (`null` when the client
+returned to its group), `playback_finished {playback_id, error?}` and
+`stream_removed {stream_id}`. At the end, `playback_finished` comes before the
+clients return.
+
 `PATCH /api/clients/{id}/latency` semantics (0.1.93+): positive `latency_ms`
 makes the client play earlier (delay = `buffer_ms − latency_ms`), matching
 Snapcast.

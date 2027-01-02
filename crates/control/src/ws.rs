@@ -105,6 +105,25 @@ pub enum Event {
         media_id: String,
         client_ids: Vec<String>,
     },
+    /// A temporary stream appeared; it carries the playback with the same ID.
+    StreamAdded {
+        stream: crate::state::StreamInfo,
+    },
+    /// Another application started to play on these speakers.
+    PlaybackStarted {
+        playback: crate::playback::Playback,
+    },
+    /// A playback ended, was stopped or (with `error`) never had any audio.
+    PlaybackFinished {
+        playback_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// The client joined a playback, or returned to its group's stream (`null`).
+    ClientPlaybackChanged {
+        client_id: String,
+        playback_id: Option<String>,
+    },
     /// Emitted when the operator changes the active media transport mode.
     TransportModeChanged {
         mode: String,

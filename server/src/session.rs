@@ -934,6 +934,14 @@ async fn session_loop(
                         }
                     }
 
+                    Ok(Event::ClientPlaybackChanged { client_id: cid, .. })
+                        if cid == client_id =>
+                    {
+                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
+                            break Err(error);
+                        }
+                    }
+
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!(%peer, dropped = n, "Event bus lagged");
                         // Events may have been missed: resynchronise the stream.
@@ -1913,6 +1921,81 @@ mod tests {
         };
         assert_eq!(settings.buffer_ms, 400);
         session.abort();
+    }
+
+    /// Another application plays on the speaker, an announcement interrupts
+    /// it, and afterwards the speaker returns first to the one, then the zone.
+    #[tokio::test]
+    async fn a_speaker_follows_its_playback_and_returns_to_it_after_announcements() {
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        let registry = crate::broadcaster::new_registry();
+        for (id, buffer_ms) in [("default", 200), ("play-1", 300), ("doorbell", 400)] {
+            let bc = Arc::new(crate::broadcaster::Broadcaster::new(id, buffer_ms));
+            crate::broadcaster::register(&registry, bc);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_stream, peer) = listener.accept().await.unwrap();
+        state
+            .try_client_connected("a", "a", "Sonium", "linux", "x", peer, 4)
+            .unwrap();
+        let (reader, writer) = server_stream.into_split();
+        tokio::spawn(session_loop(
+            reader,
+            writer,
+            peer,
+            SessionLoopContext {
+                registry,
+                cfg: ServerConfig::default(),
+                state: state.clone(),
+                client_id: "a".into(),
+                session_generation: 1,
+                udp_socket: None,
+                hello_udp_port: 0,
+                nack_router: crate::nack_router::NackRouter::new(),
+            },
+        ));
+        async fn next_buffer(client: &mut TcpStream) -> i32 {
+            match timeout(Duration::from_secs(2), read_message(client)).await {
+                Ok(Ok(Message::ServerSettings(settings))) => settings.buffer_ms,
+                other => panic!("expected settings, got {other:?}"),
+            }
+        }
+        assert_eq!(next_buffer(&mut client).await, 200);
+
+        state.prepare_playback(sonium_control::playback::NewPlayback {
+            id: "play-1".into(),
+            name: "Music Assistant".into(),
+            url: "http://ma.local/a.flac".into(),
+            client_ids: vec!["a".into()],
+            codec: "pcm".into(),
+            format: "48000:16:2".into(),
+            buffer_ms: 300,
+            chunk_ms: 20,
+        });
+        state.start_playback("play-1", Duration::ZERO);
+        assert_eq!(next_buffer(&mut client).await, 300);
+
+        state.begin_media(sonium_control::media::MediaSession {
+            id: "doorbell".into(),
+            url: "http://ha.local/ding.mp3".into(),
+            client_ids: vec!["a".into()],
+            volume: None,
+            mode: Default::default(),
+            started_at: chrono::Utc::now(),
+        });
+        assert_eq!(next_buffer(&mut client).await, 400);
+        state.end_media("doorbell");
+        assert_eq!(next_buffer(&mut client).await, 300);
+        state.end_playback("play-1", None);
+        assert_eq!(next_buffer(&mut client).await, 200);
     }
 
     /// The buffer decides when audio is played, so rooms on one stream only

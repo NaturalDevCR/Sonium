@@ -21,7 +21,7 @@ use sonium_control::{state::StreamStatus, ws::Event, ServerState};
 use tracing::instrument;
 
 /// Compute RMS level in dBFS for a block of i16 PCM samples.
-fn rms_dbfs(pcm: &[i16]) -> f32 {
+pub(crate) fn rms_dbfs(pcm: &[i16]) -> f32 {
     if pcm.is_empty() {
         return -90.0;
     }

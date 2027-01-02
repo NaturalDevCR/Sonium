@@ -77,7 +77,14 @@ class SoniumCoordinator(DataUpdateCoordinator[SoniumData]):
         data = SoniumData(
             clients={c["id"]: SoniumClient.from_dict(c) for c in clients_raw},
             groups={g["id"]: SoniumGroup.from_dict(g) for g in groups_raw},
-            streams={s["id"]: SoniumStream.from_dict(s) for s in streams_raw},
+            streams={
+                s["id"]: SoniumStream.from_dict(s)
+                for s in streams_raw
+                if not s.get("temporary")
+            },
+            playback_streams={
+                s["id"]: SoniumStream.from_dict(s) for s in streams_raw if s.get("temporary")
+            },
         )
         for media in media_raw:
             for client_id in media.get("client_ids", []):
@@ -200,7 +207,7 @@ class SoniumCoordinator(DataUpdateCoordinator[SoniumData]):
                 g.stream_id = event["stream_id"]
 
         elif ev_type == "stream_status":
-            s = data.streams.get(event["stream_id"])
+            s = data.stream(event["stream_id"])
             if s:
                 s.status = event["status"]
                 s.recovery = (
@@ -210,7 +217,7 @@ class SoniumCoordinator(DataUpdateCoordinator[SoniumData]):
                 )
 
         elif ev_type == "stream_metadata":
-            s = data.streams.get(event["stream_id"])
+            s = data.stream(event["stream_id"])
             if s:
                 s.metadata = (
                     StreamMetadata.from_dict(event["metadata"])
@@ -233,6 +240,19 @@ class SoniumCoordinator(DataUpdateCoordinator[SoniumData]):
                     c.media_id = None
                     c.media_url = None
 
+        elif ev_type == "client_playback_changed":
+            c = data.clients.get(event["client_id"])
+            if c:
+                c.playback_id = event["playback_id"]
+
+        elif ev_type == "stream_added":
+            raw = event["stream"]
+            if raw.get("temporary"):
+                data.playback_streams[raw["id"]] = SoniumStream.from_dict(raw)
+
+        elif ev_type == "stream_removed" and event["stream_id"] in data.playback_streams:
+            del data.playback_streams[event["stream_id"]]
+
         elif ev_type in ("stream_restarted", "stream_removed"):
             # Stream list changed server-side: reload everything.
             self.hass.async_create_task(self.async_request_refresh())
@@ -244,7 +264,8 @@ class SoniumCoordinator(DataUpdateCoordinator[SoniumData]):
                 c.health = HealthReport.from_dict(event["health"])
 
         elif ev_type in ("stream_level", "heartbeat", "transport_mode_changed",
-                         "stream_eq_changed", "client_observability_changed"):
+                         "stream_eq_changed", "client_observability_changed",
+                         "playback_started", "playback_finished"):
             changed = False
 
         else:

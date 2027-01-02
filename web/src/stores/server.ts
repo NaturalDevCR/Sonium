@@ -7,6 +7,9 @@ export const useServerStore = defineStore('server', () => {
   const clients      = ref<Client[]>([]);
   const groups       = ref<Group[]>([]);
   const streams      = ref<Stream[]>([]);
+  // Temporary streams of other applications, by ID. Not selectable as a source.
+  const playbackStreams = ref<Record<string, Stream>>({});
+  const allStreams = computed(() => [...streams.value, ...Object.values(playbackStreams.value)]);
   const uptime       = ref(0);
   const loading      = ref(true);
   const error        = ref<string | null>(null);
@@ -30,6 +33,20 @@ export const useServerStore = defineStore('server', () => {
     Object.fromEntries(streams.value.map((s) => [s.id, s])),
   );
 
+  /** What a zone plays: a playback all its online speakers share, else its source. */
+  function zoneStream(group: Group): Stream | undefined {
+    const online = group.client_ids.map((id) => clientsById.value[id]).filter((c) => c?.status === 'connected');
+    const playbackId = online[0]?.playback_id;
+    const shared = playbackId && online.every((c) => c.playback_id === playbackId);
+    return (shared && playbackStreams.value[playbackId]) || streamsById.value[group.stream_id];
+  }
+
+  function updateStream(id: string, change: Partial<Stream>) {
+    streams.value = streams.value.map((s) => (s.id === id ? { ...s, ...change } : s));
+    const playback = playbackStreams.value[id];
+    if (playback) playbackStreams.value = { ...playbackStreams.value, [id]: { ...playback, ...change } };
+  }
+
   // ── Bootstrap ──────────────────────────────────────────────────────────
   async function loadAll() {
     loading.value = true;
@@ -38,7 +55,10 @@ export const useServerStore = defineStore('server', () => {
       const [c, g, s] = await Promise.all([api.clients(), api.groups(), api.streams()]);
       clients.value = c;
       groups.value  = g;
-      streams.value = s;
+      streams.value = s.filter((stream) => !stream.temporary);
+      playbackStreams.value = Object.fromEntries(
+        s.filter((stream) => stream.temporary).map((stream) => [stream.id, stream]),
+      );
       serverOnline.value = true;
     } catch (e) {
       error.value = String(e);
@@ -144,20 +164,31 @@ export const useServerStore = defineStore('server', () => {
         break;
 
       case 'stream_status':
-        streams.value = streams.value.map((s) =>
-          s.id === event.stream_id
-            ? {
-                ...s,
-                status: event.status as Stream['status'],
-                recovery: event.recovery ?? null,
-              }
-            : s,
-        );
+        updateStream(event.stream_id, {
+          status: event.status as Stream['status'],
+          recovery: event.recovery ?? null,
+        });
         break;
 
       case 'stream_metadata':
-        streams.value = streams.value.map((s) =>
-          s.id === event.stream_id ? { ...s, metadata: event.metadata } : s,
+        updateStream(event.stream_id, { metadata: event.metadata });
+        break;
+
+      case 'stream_added':
+        if (event.stream.temporary) {
+          playbackStreams.value = { ...playbackStreams.value, [event.stream.id]: event.stream };
+        }
+        break;
+
+      case 'stream_removed': {
+        const { [event.stream_id]: _, ...rest } = playbackStreams.value;
+        playbackStreams.value = rest;
+        break;
+      }
+
+      case 'client_playback_changed':
+        clients.value = clients.value.map((c) =>
+          c.id === event.client_id ? { ...c, playback_id: event.playback_id } : c,
         );
         break;
 
@@ -262,7 +293,7 @@ export const useServerStore = defineStore('server', () => {
   return {
     clients, groups, streams, uptime, loading, error, streamLevels,
     connected, connecting, serverOnline, serverVersion, lastEventAt,
-    connectedClients, clientsById, streamsById,
+    connectedClients, clientsById, streamsById, playbackStreams, allStreams, zoneStream,
     loadAll, fetchStatus, applyEvent, startLiveUpdates, stopLiveUpdates, init,
   };
 });
