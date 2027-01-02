@@ -196,6 +196,10 @@ idle_timeout_ms = 3000
 silence_on_idle = true
 ```
 
+Arguments are separated by `&`. Write `%26` for an `&` that belongs to an
+argument, as in many radio addresses: `https://example.com/live?a=1%26b=2`. The
+form in the web UI does this by itself.
+
 If the process output closes, Sonium restarts the external source with backoff.
 For ordinary file and FIFO paths, Sonium reports `recovering` with retry context
 and reopens after producer disconnects, path recreation, or file replacement.

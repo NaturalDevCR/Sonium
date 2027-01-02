@@ -686,6 +686,17 @@ async fn run_pipe(
     }
 }
 
+/// `%26` stands for an `&` inside of an argument, and `%25` for the percent sign of a literal
+/// `%26`. Everything else stays as it is, because arguments are often addresses themselves.
+fn decode_pipe_arg(arg: &str) -> String {
+    let mut parts = arg.split("%25");
+    let first = parts.next().unwrap_or_default().replace("%26", "&");
+    parts.fold(first, |text, part| {
+        let literal = part.starts_with("25") || part.starts_with("26");
+        text + if literal { "%" } else { "%25" } + &part.replace("%26", "&")
+    })
+}
+
 fn parse_pipe_uri(uri: &str) -> anyhow::Result<(String, Vec<String>)> {
     let rest = uri
         .strip_prefix("pipe://")
@@ -701,7 +712,7 @@ fn parse_pipe_uri(uri: &str) -> anyhow::Result<(String, Vec<String>)> {
     }
 
     let args: Vec<String> = query
-        .map(|q| q.split('&').map(String::from).collect())
+        .map(|q| q.split('&').map(decode_pipe_arg).collect())
         .unwrap_or_default();
 
     Ok((path.to_owned(), args))
@@ -1252,6 +1263,14 @@ mod tests {
     use tokio::sync::broadcast;
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn an_argument_of_a_pipe_can_contain_the_separator() {
+        let (command, args) =
+            parse_pipe_uri("pipe:///usr/bin/ffmpeg?-i&http://r/?a=1%26b=2&x%2526y%20z&-").unwrap();
+        assert_eq!(command, "/usr/bin/ffmpeg");
+        assert_eq!(args, ["-i", "http://r/?a=1&b=2", "x%26y%20z", "-"]);
+    }
 
     #[test]
     fn pcm_frame_allocation_rejects_overflow_and_protocol_oversize() {
