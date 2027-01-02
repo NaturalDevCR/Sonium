@@ -61,6 +61,9 @@ music source -> sonium-server -> LAN -> sonium-client -> speaker
 - **Observability** through HealthReport sync metrics, Prometheus `/metrics`,
   Sync Monitor UI, and Home Assistant entities for groups, clients, streams, and
   client health.
+- **Music Assistant provider** ([`providers/sonium`](providers/sonium/README.md)):
+  every speaker is a Music Assistant player, with in-sync groups, announcements
+  over the music and song information.
 - **Announcement control plane and ducking** — authenticated, idempotent
   intents (priority `music < chime < announcement < emergency`) with bounded
   per-group queues and synchronized client-side duck envelopes. Direct URI

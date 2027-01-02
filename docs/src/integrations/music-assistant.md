@@ -1,5 +1,20 @@
 # Music Assistant / Announcements
 
+## Music Assistant player provider
+
+[`providers/sonium`](https://github.com/NaturalDevCR/Sonium/tree/main/providers/sonium)
+turns every Sonium speaker into a Music Assistant player: play, group, volume and
+announcements from Music Assistant, and the current song in the Sonium UI and Home
+Assistant. See its
+[README](https://github.com/NaturalDevCR/Sonium/blob/main/providers/sonium/README.md)
+for how to install it. It uses the
+[playbacks API](../reference/api.md#playbacks-music-from-other-applications).
+
+The rest of this page is about announcement intents, which do not need Music
+Assistant.
+
+## Announcements
+
 Sonium models announcements as a first-class playback intent rather than a
 temporary replacement stream. The server admits an announcement against one or
 more groups, schedules it, and each client applies a bounded duck envelope to

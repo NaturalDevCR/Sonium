@@ -1,0 +1,39 @@
+{
+  "manifest": {
+    "name": "Sonium",
+    "description": "Reproduce sincronizado en los altavoces de un servidor multiroom Sonium."
+  },
+  "config_entries": {
+    "host": {
+      "label": "Dirección",
+      "description": "Nombre o dirección IP del servidor Sonium."
+    },
+    "port": {
+      "label": "Puerto",
+      "description": "Puerto de la interfaz web de Sonium; por defecto, 1711."
+    },
+    "username": {
+      "label": "Usuario",
+      "description": "Una cuenta de Sonium con el rol de operador."
+    },
+    "password": {
+      "label": "Contraseña",
+      "description": "La contraseña de esa cuenta. Déjala vacía para conservar la guardada."
+    },
+    "ssl": {
+      "label": "Usar HTTPS",
+      "description": "Actívalo si accedes a Sonium mediante un proxy con certificado."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Conectar con Sonium",
+      "description": "Cada altavoz del servidor se convierte en un reproductor. Los que agrupes aquí suenan juntos sin cambiar tus zonas de Sonium."
+    }
+  },
+  "errors": {
+    "connect_failed": "No se pudo conectar con Sonium en {0}: {1}",
+    "login_failed": "Sonium no acepta ese usuario y contraseña.",
+    "operator_required": "Esta cuenta de Sonium solo puede consultar. Usa una con el rol de operador."
+  }
+}
