@@ -11,7 +11,7 @@
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -25,6 +25,7 @@ use crate::announcements::{
     AnnouncementAdmission, AnnouncementError, AnnouncementIntent, AnnouncementLifecycle,
     AnnouncementLimits, AnnouncementRecord, AnnouncementTransition,
 };
+use crate::health_history::HealthHistory;
 use crate::media::{MediaSession, PlayMediaRequest};
 use crate::metadata::StreamMetadata;
 use crate::persistence::{
@@ -37,7 +38,11 @@ use sonium_common::SoniumError;
 use sonium_protocol::messages::{AnnouncementControlV1, EqBand, HealthReport};
 use sonium_transport::TransportMode;
 use std::cmp::Reverse;
+use std::time::Instant;
 use tokio::sync::broadcast;
+
+/// More would only repeat the same.
+const MAX_SOURCE_ERRORS: usize = 20;
 
 // ── Client ────────────────────────────────────────────────────────────────
 
@@ -60,6 +65,9 @@ pub struct ClientInfo {
     pub hostname: String,
     /// Client application name (e.g. `"Sonium"`, `"Snapclient"`).
     pub client_name: String,
+    /// Version of that application, as far as known.
+    #[serde(default)]
+    pub version: String,
     /// Operating system string.
     pub os: String,
     /// CPU architecture.
@@ -225,6 +233,9 @@ pub struct ServerState {
     /// Without the built-in ones.
     dsp_presets: RwLock<Vec<crate::dsp::DspPreset>>,
     meters: Arc<crate::meters::MeterHub>,
+    health_history: Mutex<HealthHistory>,
+    /// The last errors of every source.
+    source_errors: Mutex<HashMap<String, VecDeque<(Instant, String)>>>,
     /// Snapshot of stream settings loaded at startup.
     saved_streams: Vec<PersistedStream>,
     /// Active media transport configuration (runtime-mutable via control API).
@@ -370,6 +381,7 @@ impl ServerState {
                                 id: c.id.clone(),
                                 hostname: c.hostname.clone(),
                                 client_name: "Sonium".into(),
+                                version: String::new(),
                                 os: "unknown".into(),
                                 arch: "unknown".into(),
                                 remote_addr: "".into(),
@@ -406,6 +418,8 @@ impl ServerState {
             persistence,
             dsp_presets: RwLock::default(),
             meters: Arc::default(),
+            health_history: Mutex::default(),
+            source_errors: Mutex::default(),
             saved_streams,
             transport: parking_lot::Mutex::new(TransportState {
                 mode: TransportMode::Tcp,
@@ -463,12 +477,15 @@ impl ServerState {
         let mut groups = self.groups.write();
         for pg in persisted {
             self.announcements.lock().add_group(pg.id.clone());
-            groups.entry(pg.id.clone()).or_insert_with(|| Group {
+            // The default zone is already there, with its original name.
+            let group = groups.entry(pg.id.clone()).or_insert_with(|| Group {
                 id: pg.id,
-                name: pg.name,
-                stream_id: pg.stream_id,
+                name: String::new(),
+                stream_id: String::new(),
                 client_ids: vec![],
             });
+            group.name = pg.name;
+            group.stream_id = pg.stream_id;
         }
         for client in self.clients.read().values() {
             if let Some(group) = groups.get_mut(&client.group_id) {
@@ -649,6 +666,7 @@ impl ServerState {
                 id: id.clone(),
                 hostname: hostname.clone(),
                 client_name: client_name.into(),
+                version: String::new(),
                 os: os.into(),
                 arch: arch.into(),
                 remote_addr: addr.to_string(),
@@ -708,8 +726,10 @@ impl ServerState {
             self.events.emit(crate::ws::Event::ClientDeleted {
                 client_id: evicted.id.clone(),
             });
+            self.health_history.lock().forget(&evicted.id);
             self.notify_client_removed(&evicted.id, evicted.session_generation);
         }
+        self.health_history.lock().connected(&id, Instant::now());
         let session_generation = info.session_generation;
         self.events
             .emit(crate::ws::Event::ClientConnected { client: info });
@@ -782,6 +802,7 @@ impl ServerState {
         self.events.emit(crate::ws::Event::ClientDeleted {
             client_id: client_id.into(),
         });
+        self.health_history.lock().forget(client_id);
         self.notify_client_removed(client_id, info.session_generation);
         self.persist();
         true
@@ -1000,8 +1021,56 @@ impl ServerState {
         }
     }
 
+    /// What speakers reported in the last minutes.
+    pub fn health_history(&self) -> parking_lot::MutexGuard<'_, HealthHistory> {
+        self.health_history.lock()
+    }
+
+    /// Remember why a source does not work.
+    pub fn note_source_error(&self, stream_id: &str, error: impl Into<String>) {
+        let mut errors = self.source_errors.lock();
+        let errors = errors.entry(stream_id.to_owned()).or_default();
+        errors.push_back((Instant::now(), error.into()));
+        if errors.len() > MAX_SOURCE_ERRORS {
+            errors.pop_front();
+        }
+    }
+
+    pub fn source_errors(&self, stream_id: &str, since: Option<Instant>) -> Vec<String> {
+        let errors = self.source_errors.lock();
+        let errors = errors.get(stream_id).into_iter().flatten();
+        errors
+            .filter(|(at, _)| since.is_none_or(|since| *at >= since))
+            .map(|(_, error)| error.clone())
+            .collect()
+    }
+
+    pub fn set_client_version(&self, client_id: &str, version: String) {
+        if let Some(client) = self.clients.write().get_mut(client_id) {
+            client.version = version;
+        }
+    }
+
     /// Update health metrics for a client and push to UI.
     pub fn set_client_health(&self, client_id: &str, health: HealthReport) -> bool {
+        self.set_client_health_at(client_id, health, Instant::now())
+    }
+
+    /// Like [`Self::set_client_health`], for a report that arrived at this time.
+    pub fn set_client_health_at(
+        &self,
+        client_id: &str,
+        health: HealthReport,
+        now: Instant,
+    ) -> bool {
+        let stream_id = self.client_music_stream_id(client_id).filter(|id| {
+            let streams = self.streams.read();
+            let status = streams.get(id).map(|stream| &stream.status);
+            status.is_some_and(|status| *status == StreamStatus::Playing)
+        });
+        self.health_history
+            .lock()
+            .record(client_id, stream_id.as_deref(), &health, now);
         let mut clients = self.clients.write();
         if let Some(c) = clients.get_mut(client_id) {
             c.health = Some(health.clone());
@@ -1959,6 +2028,20 @@ impl ServerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_zone_keeps_its_name_and_source_over_a_restart() {
+        let state = ServerState::new(Arc::new(EventBus::new()), None, vec![], vec![]);
+        state.restore_groups(vec![PersistedGroup {
+            id: "default".into(),
+            name: "Living room".into(),
+            stream_id: "radio".into(),
+        }]);
+        let groups = state.all_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Living room");
+        assert_eq!(groups[0].stream_id, "radio");
+    }
 
     fn song(title: &str) -> Option<StreamMetadata> {
         Some(StreamMetadata {

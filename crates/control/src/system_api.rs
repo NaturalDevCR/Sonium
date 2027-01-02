@@ -4,9 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path as AxumPath, Query, Request, State},
+    extract::{Path as AxumPath, Query},
     http::{header, StatusCode},
-    middleware::{self, Next},
+    middleware,
     response::{IntoResponse, Json, Response},
     routing::{get, post},
     Router,
@@ -17,8 +17,8 @@ use serde::Serialize;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
-use crate::auth::{Claims, UserStore};
-use crate::auth_api::AuthUser;
+use crate::auth::UserStore;
+use crate::auth_api::require_admin_auth;
 
 pub fn router(store: Arc<UserStore>) -> Router {
     Router::new()
@@ -34,28 +34,6 @@ pub fn router(store: Arc<UserStore>) -> Router {
             require_admin_auth,
         ))
         .with_state(store)
-}
-
-async fn require_admin_auth(
-    State(store): State<Arc<UserStore>>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let token = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "));
-
-    let claims: Option<Claims> = token.and_then(|t| store.verify_token(t));
-    match claims {
-        Some(c) if c.role == "admin" => {
-            req.extensions_mut().insert(AuthUser(c));
-            next.run(req).await
-        }
-        Some(_) => (StatusCode::FORBIDDEN, "admin role required").into_response(),
-        None => (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response(),
-    }
 }
 
 #[derive(Serialize)]

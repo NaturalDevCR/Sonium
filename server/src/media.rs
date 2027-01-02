@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 use sonium_codec::make_encoder;
 use sonium_common::config::ServerConfig;
 use sonium_common::SampleFormat;
-use sonium_control::media::{AnnouncementMode, MediaSession, PlayMediaRequest};
+use sonium_control::media::{AnnouncementMode, MediaSession, PlayMediaRequest, CLICKS};
 use sonium_control::ServerState;
 use sonium_protocol::{
     messages::{CodecHeader, Message, WireChunk},
@@ -192,7 +192,13 @@ fn start(
             wanted: &|started| !started || state.media_client_count(&id) > 0,
             level: &|_| {},
         };
-        if let Err(e) = play_url(&url, &id, output, audience).await {
+        let result = if url == CLICKS {
+            let clicks = click_track(output.fmt);
+            play_pcm(clicks.as_slice(), &id, output, audience).await
+        } else {
+            play_url(&url, &id, output, audience).await
+        };
+        if let Err(e) = result {
             warn!(media = %id, "Media playback failed: {e}");
         }
         state.end_media(&id);
@@ -201,6 +207,32 @@ fn start(
     });
 
     Ok(session)
+}
+
+const CLICK_COUNT: usize = 12;
+const CLICK_MS: f64 = 12.0;
+
+/// One short click per second as 16-bit PCM. They begin at once and have no
+/// pitch to speak of, so that two speakers a few milliseconds apart are heard.
+fn click_track(fmt: SampleFormat) -> Vec<u8> {
+    let rate = f64::from(fmt.rate);
+    let length = (rate * CLICK_MS / 1000.0) as usize;
+    let mut pcm = Vec::new();
+    for _ in 0..CLICK_COUNT {
+        for frame in 0..fmt.rate as usize {
+            let sample = if frame < length {
+                let t = frame as f64 / rate;
+                let tone = (std::f64::consts::TAU * 1800.0 * t).cos();
+                (tone * (-t * 400.0).exp() * 0.4 * f64::from(i16::MAX)) as i16
+            } else {
+                0
+            };
+            for _ in 0..fmt.channels {
+                pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+    }
+    pcm
 }
 
 /// Where the audio goes.
@@ -407,4 +439,33 @@ pub(crate) async fn play_pcm(
         publish(&silence, ts)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicks_come_once_a_second_on_every_channel() {
+        for fmt in [
+            SampleFormat::new(48_000, 16, 2),
+            SampleFormat::new(44_100, 16, 1),
+        ] {
+            let pcm = click_track(fmt);
+            let samples: Vec<i32> = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|s| i32::from(i16::from_le_bytes(*s)))
+                .collect();
+            let second = fmt.rate as usize * fmt.channels as usize;
+            assert_eq!(samples.len(), CLICK_COUNT * second);
+            for click in samples.chunks(second) {
+                assert!(click[0] > 10_000, "the click has no sharp start");
+                assert_eq!(click[0], click[fmt.channels as usize - 1]);
+                assert!(click.iter().all(|s| s.abs() < 16_000), "too loud");
+                assert!(click[second / 10..].iter().all(|s| *s == 0));
+            }
+        }
+    }
 }

@@ -388,25 +388,35 @@ pub async fn handle(
     }
 
     let hello_msg = read_message(&mut stream).await?;
-    let (client_id, hostname, client_name, os, arch, proto_ver, hello_udp_port, dsp_version) =
-        if let Message::Hello(h) = &hello_msg {
-            debug!(%peer, id = %h.id, udp_port = h.udp_port, "Hello received");
-            (
-                h.id.clone(),
-                h.hostname.clone(),
-                h.client_name.clone(),
-                h.os.clone(),
-                h.arch.clone(),
-                h.protocol_version,
-                h.udp_port,
-                h.dsp_version,
-            )
-        } else {
-            return Err(anyhow::anyhow!(
-                "expected Hello, got {:?}",
-                hello_msg.message_type()
-            ));
-        };
+    let (
+        client_id,
+        hostname,
+        client_name,
+        version,
+        os,
+        arch,
+        proto_ver,
+        hello_udp_port,
+        dsp_version,
+    ) = if let Message::Hello(h) = &hello_msg {
+        debug!(%peer, id = %h.id, udp_port = h.udp_port, "Hello received");
+        (
+            h.id.clone(),
+            h.hostname.clone(),
+            h.client_name.clone(),
+            h.version.clone(),
+            h.os.clone(),
+            h.arch.clone(),
+            h.protocol_version,
+            h.udp_port,
+            h.dsp_version,
+        )
+    } else {
+        return Err(anyhow::anyhow!(
+            "expected Hello, got {:?}",
+            hello_msg.message_type()
+        ));
+    };
 
     validate_client_id(&client_id)?;
     tracing::Span::current().record("client_id", client_id.as_str());
@@ -419,6 +429,7 @@ pub async fn handle(
         peer,
         proto_ver,
     )?;
+    state.set_client_version(&client_id, version);
     state.set_client_dsp_version(&client_id, dsp_version);
     metrics::register_client_session(&client_id, session_generation);
     metrics::TOTAL_CONNECTIONS.inc();

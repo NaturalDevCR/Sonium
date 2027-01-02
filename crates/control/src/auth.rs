@@ -272,7 +272,21 @@ impl UserStore {
 
     fn load_from_disk(&self) -> anyhow::Result<()> {
         let raw = std::fs::read_to_string(&self.file_path)?;
-        let file: UsersFile = serde_json::from_str(&raw)?;
+        let (users, jwt_secret) = Self::parse_file(&raw)?;
+        if let Some(secret) = jwt_secret {
+            *self.jwt_secret.write() = secret;
+        }
+        *self.users.write() = users;
+        Ok(())
+    }
+
+    /// Whether the server could start with this content of the users file.
+    pub(crate) fn check_file(raw: &str) -> anyhow::Result<()> {
+        Self::parse_file(raw).map(|_| ())
+    }
+
+    fn parse_file(raw: &str) -> anyhow::Result<(HashMap<String, User>, Option<String>)> {
+        let file: UsersFile = serde_json::from_str(raw)?;
         let jwt_secret = match file.jwt_secret {
             Some(secret) if secret.is_empty() => {
                 return Err(anyhow::anyhow!("users file contains an empty JWT secret"));
@@ -312,11 +326,7 @@ impl UserStore {
         if !has_admin {
             return Err(anyhow::anyhow!("users file contains no admin account"));
         }
-        if let Some(secret) = jwt_secret {
-            *self.jwt_secret.write() = secret;
-        }
-        *self.users.write() = users;
-        Ok(())
+        Ok((users, jwt_secret))
     }
 
     fn persist(&self) -> anyhow::Result<()> {

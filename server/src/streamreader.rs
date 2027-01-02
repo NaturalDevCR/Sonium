@@ -488,9 +488,11 @@ async fn run_tcp(
                         anyhow::bail!("[{stream_id}] connect {}: {error}", tcp.addr);
                     }
                     Ok(Err(error)) => {
+                        state.note_source_error(stream_id, format!("{}: {error}", tcp.addr));
                         warn!(stream = stream_id, addr = %tcp.addr, "Cannot connect to TCP source: {error}")
                     }
                     Err(_) => {
+                        state.note_source_error(stream_id, format!("{}: no answer", tcp.addr));
                         warn!(stream = stream_id, addr = %tcp.addr, "TCP source connection timed out")
                     }
                 }
@@ -625,14 +627,21 @@ async fn run_pipe(
 
         let received_frame = result.received_frame();
 
-        match child.try_wait() {
+        // A program that is about to exit still has something to say.
+        let exited = tokio::time::timeout(EXIT_GRACE, child.wait()).await;
+        match exited.map_or(Ok(None), |status| status.map(Some)) {
             Ok(Some(status)) if !status.success() => {
                 let stderr_bytes = stderr_task.await.unwrap_or_default();
                 let stderr_str = String::from_utf8_lossy(&stderr_bytes);
                 let tail = stderr_str.trim();
                 if tail.is_empty() {
+                    state.note_source_error(stream_id, format!("{cmd}: {status}"));
                     warn!(stream = stream_id, %status, "External audio source exited");
                 } else {
+                    // The reason is usually at the end.
+                    let last = tail.lines().last().unwrap_or(tail);
+                    let last: String = last.chars().take(300).collect();
+                    state.note_source_error(stream_id, format!("{cmd}: {last}"));
                     warn!(stream = stream_id, %status, stderr = %tail, "External audio source exited");
                 }
             }
@@ -722,6 +731,7 @@ fn parse_pipe_uri(uri: &str) -> anyhow::Result<(String, Vec<String>)> {
 
 const REOPEN_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(2);
+const EXIT_GRACE: Duration = Duration::from_millis(500);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type PathReader = Box<dyn AsyncRead + Send + Unpin>;
@@ -2213,5 +2223,50 @@ mod tests {
         })
         .await;
         assert_eq!(accepted, "client");
+    }
+
+    /// The output of a program closes a moment before the program counts as
+    /// finished. The reason of its death must not get lost in between.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_that_dies_leaves_its_reason() {
+        for delay in ["0", "0.1"] {
+            let state = Arc::new(ServerState::new(
+                Arc::new(sonium_control::EventBus::new()),
+                None,
+                vec![],
+                vec![],
+            ));
+            let stream = StreamSource {
+                id: "radio".into(),
+                source: format!(
+                    "pipe:///bin/sh?-c&exec >%26-; sleep {delay}; echo no such station >%262; exit 3"
+                ),
+                codec: "pcm".into(),
+                ..Default::default()
+            };
+            let reader = run(
+                Arc::new(Broadcaster::new("radio", 1000)),
+                stream,
+                state.clone(),
+                crate::broadcaster::new_registry(),
+                CancellationToken::new(),
+            );
+            let noted = async {
+                while state.source_errors("radio", None).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                _ = reader => panic!("the source gave up"),
+                result = timeout(Duration::from_millis(1500), noted) => {
+                    assert!(result.is_ok(), "no reason after {delay} s");
+                }
+            }
+            assert_eq!(
+                state.source_errors("radio", None),
+                ["/bin/sh: no such station"]
+            );
+        }
     }
 }

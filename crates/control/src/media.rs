@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 pub use sonium_common::config::AnnouncementMode;
 use tokio::sync::oneshot;
 
+/// Instead of an address: clicks at regular intervals, to hear whether speakers
+/// play together and which one is which.
+pub const CLICKS: &str = "sonium:clicks";
+
 /// An active one-shot media playback.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaSession {

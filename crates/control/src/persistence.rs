@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::auth::replace_file;
 
-const STATE_FILE: &str = "sonium-state.json";
+pub(crate) const STATE_FILE: &str = "sonium-state.json";
 const CURRENT_VERSION: u32 = 1;
 
 // ── Persisted types ───────────────────────────────────────────────────────
@@ -76,10 +76,19 @@ pub struct SavedState {
 }
 
 #[derive(Serialize)]
-struct StateFile<'a> {
+pub(crate) struct StateFile<'a> {
     version: u32,
     #[serde(flatten)]
     state: &'a SavedState,
+}
+
+impl<'a> StateFile<'a> {
+    pub fn new(state: &'a SavedState) -> Self {
+        Self {
+            version: CURRENT_VERSION,
+            state,
+        }
+    }
 }
 
 // ── PersistenceStore ──────────────────────────────────────────────────────
@@ -144,10 +153,7 @@ impl PersistenceStore {
 
     /// Persist the current state to disk.
     pub fn save(&self, state: &SavedState) {
-        let file = StateFile {
-            version: CURRENT_VERSION,
-            state,
-        };
+        let file = StateFile::new(state);
         match serde_json::to_string_pretty(&file) {
             Ok(json) => {
                 if let Err(e) = self.replace(json.as_bytes()) {

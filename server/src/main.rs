@@ -24,6 +24,7 @@ use tracing_subscriber::prelude::*;
 use tokio::time::Duration;
 
 use sonium_common::config::{ServerConfig, StreamSource};
+use sonium_control::backup::{BackupStore, Start};
 use sonium_control::{ws::Event, EventBus, PersistenceStore, ServerState, UserStore};
 use sonium_transport::TransportMode;
 
@@ -93,7 +94,23 @@ fn read_initial_admin_password(mut reader: impl Read) -> anyhow::Result<String> 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let backups = Arc::new(BackupStore::new(&cli.config));
+    // Before anything reads the files that a backup may replace.
+    let start = if cli.check_config || cli.init_admin {
+        Start::Normal
+    } else {
+        backups.begin_start()
+    };
+    let result = run(cli, backups.clone(), start).await;
+    if let (Start::Trial, Err(error)) = (start, &result) {
+        // Does nothing once the start was confirmed.
+        backups.roll_back(&format!("{error:#}"));
+    }
+    result
+}
 
+async fn run(cli: Cli, backups: Arc<BackupStore>, start: Start) -> anyhow::Result<()> {
+    let loaded_config = std::fs::read_to_string(&cli.config).ok();
     let mut cfg = if cli.check_config {
         ServerConfig::from_file(&cli.config)
     } else {
@@ -195,6 +212,13 @@ async fn main() -> anyhow::Result<()> {
         streams = cfg.streams.len(),
         "Sonium server starting"
     );
+    if start == Start::RolledBack {
+        let reason = backups.restore_status().last.and_then(|last| last.error);
+        warn!(
+            reason,
+            "The requested backup was not restored; the previous files are back"
+        );
+    }
 
     // ── Shutdown coordination ─────────────────────────────────────────────
     let shutdown = CancellationToken::new();
@@ -325,21 +349,51 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── HTTP control server (REST API + embedded web UI) ──────────────────
-    {
-        let state = state.clone();
-        let auth = auth.clone();
-        let config_path = cli.config.clone();
-        let addr = SocketAddr::new(control_bind, cfg.server.control_port);
-        let cancel = shutdown.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                result = control_server::run(state, auth, config_path, None, addr) => {
-                    if let Err(e) = result {
-                        warn!("Control server error: {e}");
+    let control_addr = SocketAddr::new(control_bind, cfg.server.control_port);
+    match TcpListener::bind(&control_addr).await {
+        Ok(listener) => {
+            let state = state.clone();
+            let auth = auth.clone();
+            let backups = backups.clone();
+            let cancel = shutdown.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    result = control_server::run(state, auth, backups, loaded_config, None, listener) => {
+                        if let Err(e) = result {
+                            warn!("Control server error: {e}");
+                        }
+                    }
+                    _ = cancel.cancelled() => {
+                        info!("Control server shutting down");
                     }
                 }
-                _ = cancel.cancelled() => {
-                    info!("Control server shutting down");
+            });
+        }
+        // Without it nobody could choose another backup.
+        Err(e) if start == Start::Trial => {
+            return Err(e).with_context(|| format!("cannot bind to {control_addr}"));
+        }
+        Err(e) => warn!("Control server error: cannot bind to {control_addr}: {e}"),
+    }
+
+    // ── Daily backups ─────────────────────────────────────────────────────
+    {
+        let backups = backups.clone();
+        let cancel = shutdown.clone();
+        tokio::spawn(async move {
+            // Not while the server starts, and with time for the clock to be set.
+            let mut next = Duration::from_secs(120);
+            while cancel
+                .run_until_cancelled(tokio::time::sleep(next))
+                .await
+                .is_some()
+            {
+                next = Duration::from_secs(600);
+                let backups = backups.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || backups.create_daily(chrono::Utc::now()));
+                if let Ok(Err(error)) = result.await {
+                    warn!(%error, "Could not make the daily backup");
                 }
             }
         });
@@ -396,6 +450,9 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot bind to {addr}"))?;
     info!("Listening for audio clients on {addr}");
+    if start == Start::Trial {
+        backups.confirm_start();
+    }
     let session_capacity = Arc::new(Semaphore::new(cfg.server.max_clients));
 
     // ── Accept loop with graceful shutdown ─────────────────────────────────
@@ -524,6 +581,7 @@ fn spawn_stream(
             result = streamreader::run(bc, stream_cfg.clone(), state2, reg2, task_cancel.clone()) => {
                 if let Err(e) = result {
                     warn!("[{}] Stream reader exited: {e}", stream_cfg.id);
+                    state3.note_source_error(&stream_cfg.id, e.to_string());
                     state3.set_stream_status(&stream_cfg.id, sonium_control::state::StreamStatus::Error);
                 } else {
                     state3.set_stream_status(&stream_cfg.id, sonium_control::state::StreamStatus::Idle);
