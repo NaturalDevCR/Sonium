@@ -274,6 +274,9 @@ pub(crate) async fn play_url(
             "error",
             "-protocol_whitelist",
             "http,https,tcp,tls,crypto",
+            // Give up on a server that stops sending, in microseconds.
+            "-rw_timeout",
+            "10000000",
             "-i",
             url,
             "-vn",

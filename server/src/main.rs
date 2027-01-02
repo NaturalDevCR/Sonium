@@ -3,6 +3,7 @@ mod broadcaster;
 mod control_server;
 mod duck;
 mod encoder;
+mod logfile;
 mod media;
 mod metrics;
 mod nack_router;
@@ -164,15 +165,20 @@ async fn run(cli: Cli, backups: Arc<BackupStore>, start: Start) -> anyhow::Resul
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     if let Err(e) = std::fs::create_dir_all(&log_dir) {
-        warn!(path = %log_dir.display(), "Could not create log directory: {e}");
+        eprintln!("cannot create {}: {e}", log_dir.display());
     }
     std::env::set_var("SONIUM_LOG_FILE", &log_path);
-    let log_file_name = log_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("sonium.log");
-    let file_appender = tracing_appender::rolling::never(&log_dir, log_file_name);
-    let (file_writer, _log_guard) = tracing_appender::non_blocking(file_appender);
+    let log_file: Box<dyn std::io::Write + Send> = match logfile::RotatingFile::open(&log_path) {
+        Ok(file) => Box::new(file),
+        Err(e) => {
+            eprintln!(
+                "cannot write {}: {e}; logging to standard output only",
+                log_path.display()
+            );
+            Box::new(std::io::sink())
+        }
+    };
+    let (file_writer, _log_guard) = tracing_appender::non_blocking(log_file);
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         format!("{},mdns_sd::service_daemon=off", cfg.log.level)
@@ -293,6 +299,9 @@ async fn run(cli: Cli, backups: Arc<BackupStore>, start: Start) -> anyhow::Resul
         );
         drop((cancel, handle));
     }
+
+    let configured: Vec<String> = cfg.streams.iter().map(|s| s.id.clone()).collect();
+    state.finish_stream_registration(&configured);
 
     // ── One-shot media worker (announcements / TTS / play_media) ─────────
     state.set_media_backend(media::spawn_worker(

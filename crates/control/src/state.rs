@@ -191,6 +191,9 @@ pub struct StreamRecovery {
     pub retry_in_ms: u64,
 }
 
+/// Codec, format and source of a stream that has not been registered yet.
+const UNKNOWN: &str = "Unknown";
+
 fn default_chunk_ms() -> u32 {
     20
 }
@@ -207,10 +210,21 @@ struct TransportState {
 type StreamStatusHook = dyn Fn(&str, StreamStatus, Option<StreamRecovery>) + Send + Sync + 'static;
 type ClientRemovalHook = dyn Fn(&str, u64) + Send + Sync + 'static;
 
+/// The settings of a stream that outlive a restart.
+fn stream_settings(stream: &StreamInfo) -> PersistedStream {
+    PersistedStream {
+        id: stream.id.clone(),
+        eq_bands: stream.eq_bands.clone(),
+        eq_enabled: stream.eq_enabled,
+    }
+}
+
 // ── ServerState ──────────────────────────────────────────────────────────
 
 /// Thread-safe in-memory state shared between the audio server and the
 /// control API.
+///
+/// Lock order: `clients` before `groups` before `announcements`.
 pub struct ServerState {
     clients: RwLock<HashMap<String, ClientInfo>>,
     /// Serializes client replacement with deletion without holding either
@@ -236,8 +250,12 @@ pub struct ServerState {
     health_history: Mutex<HealthHistory>,
     /// The last errors of every source.
     source_errors: Mutex<HashMap<String, VecDeque<(Instant, String)>>>,
-    /// Snapshot of stream settings loaded at startup.
-    saved_streams: Vec<PersistedStream>,
+    /// Held from taking a snapshot until it is on disk, so that concurrent
+    /// changes cannot leave the older of two snapshots behind.
+    persist_lock: Mutex<()>,
+    /// Settings of streams that are not running (not registered yet, or
+    /// missing from the current configuration), kept for when they return.
+    saved_streams: Mutex<HashMap<String, PersistedStream>>,
     /// Active media transport configuration (runtime-mutable via control API).
     transport: parking_lot::Mutex<TransportState>,
     /// IANA timezone identifier for log timestamps and web UI display.
@@ -301,56 +319,37 @@ impl ServerState {
         };
         groups.insert("default".into(), default_grp);
 
-        let mut streams = HashMap::new();
-        for ps in &saved_streams {
-            streams.insert(
-                ps.id.clone(),
-                StreamInfo {
-                    id: ps.id.clone(),
-                    display_name: None, // No display_name in PersistedStream yet
-                    codec: "Unknown".into(),
-                    format: "Unknown".into(),
-                    source: "Unknown".into(),
-                    buffer_ms: 1000,
-                    buffer_ms_overridden: false,
-                    chunk_ms: 20,
-                    chunk_ms_overridden: false,
-                    idle_timeout_ms: None,
-                    silence_on_idle: false,
-                    status: StreamStatus::Idle,
-                    recovery: None,
-                    metadata: None,
-                    eq_bands: ps.eq_bands.clone(),
-                    eq_enabled: ps.eq_enabled,
-                    temporary: false,
-                },
-            );
-        }
+        let saved_streams: HashMap<String, PersistedStream> = saved_streams
+            .into_iter()
+            .map(|stream| (stream.id.clone(), stream))
+            .collect();
 
-        if !streams.contains_key("default") {
-            streams.insert(
-                "default".into(),
-                StreamInfo {
-                    id: "default".into(),
-                    display_name: Some("Default Stream".into()),
-                    codec: "Unknown".into(),
-                    format: "Unknown".into(),
-                    source: "Unknown".into(),
-                    buffer_ms: 1000,
-                    buffer_ms_overridden: false,
-                    chunk_ms: 20,
-                    chunk_ms_overridden: false,
-                    idle_timeout_ms: None,
-                    silence_on_idle: false,
-                    status: StreamStatus::Idle,
-                    recovery: None,
-                    metadata: None,
-                    eq_bands: vec![],
-                    eq_enabled: true,
-                    temporary: false,
-                },
-            );
-        }
+        // Placeholder for the default group until the real stream registers.
+        let saved_default = saved_streams.get("default");
+        let streams = HashMap::from([(
+            "default".to_string(),
+            StreamInfo {
+                id: "default".into(),
+                display_name: Some("Default Stream".into()),
+                codec: UNKNOWN.into(),
+                format: UNKNOWN.into(),
+                source: UNKNOWN.into(),
+                buffer_ms: 1000,
+                buffer_ms_overridden: false,
+                chunk_ms: 20,
+                chunk_ms_overridden: false,
+                idle_timeout_ms: None,
+                silence_on_idle: false,
+                status: StreamStatus::Idle,
+                recovery: None,
+                metadata: None,
+                eq_bands: saved_default
+                    .map(|s| s.eq_bands.clone())
+                    .unwrap_or_default(),
+                eq_enabled: saved_default.is_none_or(|s| s.eq_enabled),
+                temporary: false,
+            },
+        )]);
 
         let mut announcements = AnnouncementScheduler::new(
             AnnouncementLimits::default(),
@@ -420,7 +419,8 @@ impl ServerState {
             meters: Arc::default(),
             health_history: Mutex::default(),
             source_errors: Mutex::default(),
-            saved_streams,
+            persist_lock: Mutex::new(()),
+            saved_streams: Mutex::new(saved_streams),
             transport: parking_lot::Mutex::new(TransportState {
                 mode: TransportMode::Tcp,
                 server_udp_port: 0,
@@ -474,28 +474,34 @@ impl ServerState {
 
     /// Restore persisted groups (call before accepting any client connections).
     pub fn restore_groups(&self, persisted: Vec<PersistedGroup>) {
-        let mut groups = self.groups.write();
-        for pg in persisted {
-            self.announcements.lock().add_group(pg.id.clone());
-            // The default zone is already there, with its original name.
-            let group = groups.entry(pg.id.clone()).or_insert_with(|| Group {
-                id: pg.id,
-                name: String::new(),
-                stream_id: String::new(),
-                client_ids: vec![],
-            });
-            group.name = pg.name;
-            group.stream_id = pg.stream_id;
-        }
-        for client in self.clients.read().values() {
-            if let Some(group) = groups.get_mut(&client.group_id) {
-                if !group.client_ids.contains(&client.id) {
-                    group.client_ids.push(client.id.clone());
+        let group_ids: Vec<String> = {
+            let mut clients = self.clients.write();
+            let mut groups = self.groups.write();
+            for pg in persisted {
+                self.announcements.lock().add_group(pg.id.clone());
+                // The default group always exists, but its name and stream
+                // are the operator's to change.
+                let group = groups.entry(pg.id.clone()).or_insert_with(|| Group {
+                    id: pg.id,
+                    name: String::new(),
+                    stream_id: String::new(),
+                    client_ids: vec![],
+                });
+                group.name = pg.name;
+                group.stream_id = pg.stream_id;
+            }
+            for client in clients.values_mut() {
+                if !groups.contains_key(&client.group_id) {
+                    client.group_id = "default".into();
+                }
+                if let Some(group) = groups.get_mut(&client.group_id) {
+                    if !group.client_ids.contains(&client.id) {
+                        group.client_ids.push(client.id.clone());
+                    }
                 }
             }
-        }
-        let group_ids: Vec<String> = groups.keys().cloned().collect();
-        drop(groups);
+            groups.keys().cloned().collect()
+        };
         let now_ms = Utc::now().timestamp_millis();
         for group_id in group_ids {
             self.reconcile_announcement_group(&group_id, now_ms);
@@ -508,6 +514,7 @@ impl ServerState {
         let Some(store) = &self.persistence else {
             return;
         };
+        let _saving = self.persist_lock.lock();
         let groups: Vec<PersistedGroup> = self
             .groups
             .read()
@@ -532,20 +539,19 @@ impl ServerState {
                 observability_enabled: c.observability_enabled,
                 dsp: c.dsp.to_persisted(),
                 group_id: c.group_id.clone(),
-                last_seen: Utc::now(),
+                // Once disconnected, `connected_at` is when that happened.
+                last_seen: if c.is_connected() {
+                    Utc::now()
+                } else {
+                    c.connected_at
+                },
             })
             .collect();
-        let streams: Vec<PersistedStream> = self
-            .streams
-            .read()
-            .values()
-            .filter(|s| !s.temporary)
-            .map(|s| PersistedStream {
-                id: s.id.clone(),
-                eq_bands: s.eq_bands.clone(),
-                eq_enabled: s.eq_enabled,
-            })
-            .collect();
+        let mut streams: HashMap<String, PersistedStream> = self.saved_streams.lock().clone();
+        for s in self.streams.read().values().filter(|s| !s.temporary) {
+            streams.insert(s.id.clone(), stream_settings(s));
+        }
+        let streams: Vec<PersistedStream> = streams.into_values().collect();
 
         store.save(&SavedState {
             groups,
@@ -613,6 +619,7 @@ impl ServerState {
 
         let (info, evicted) = {
             let mut clients = self.clients.write();
+            let mut groups = self.groups.write();
             let existing = clients.get(&id).cloned();
             if existing.as_ref().is_some_and(ClientInfo::is_connected) {
                 return Err(SoniumError::Protocol(
@@ -660,6 +667,11 @@ impl ServerState {
                 } else {
                     (100, false, 0, "default".into(), None, false)
                 };
+            let group_id = if groups.contains_key(&group_id) {
+                group_id
+            } else {
+                "default".into()
+            };
 
             let session_generation = self.next_client_generation.fetch_add(1, Ordering::Relaxed);
             let info = ClientInfo {
@@ -686,32 +698,18 @@ impl ServerState {
                 dsp,
             };
             clients.insert(id.clone(), info.clone());
+
+            // Drop stale memberships, then join the (restored) group.
+            for group in groups.values_mut() {
+                group.client_ids.retain(|cid| {
+                    cid != &id && evicted.as_ref().is_none_or(|evicted| cid != &evicted.id)
+                });
+            }
+            if let Some(group) = groups.get_mut(&info.group_id) {
+                group.client_ids.push(id.clone());
+            }
             (info, evicted)
         };
-
-        // Place into the correct group (restored or default).
-        {
-            let mut groups = self.groups.write();
-            if let Some(evicted) = &evicted {
-                if let Some(group) = groups.get_mut(&evicted.group_id) {
-                    group
-                        .client_ids
-                        .retain(|client_id| client_id != &evicted.id);
-                }
-            }
-            // Remove from any group that already lists this client (stale from previous session).
-            for g in groups.values_mut() {
-                g.client_ids.retain(|cid| cid != &id);
-            }
-            let target = if groups.contains_key(&info.group_id) {
-                info.group_id.clone()
-            } else {
-                "default".into()
-            };
-            if let Some(grp) = groups.get_mut(&target) {
-                grp.client_ids.push(id.clone());
-            }
-        }
 
         let now_ms = Utc::now().timestamp_millis();
         self.reconcile_announcement_group(&info.group_id, now_ms);
@@ -789,13 +787,13 @@ impl ServerState {
                 Some(c) if c.is_connected() => return false,
                 _ => {}
             }
-            clients.remove(client_id).expect("client was checked above")
+            let info = clients.remove(client_id).expect("client was checked above");
+            if let Some(g) = self.groups.write().get_mut(&info.group_id) {
+                g.client_ids.retain(|id| id != client_id);
+            }
+            info
         };
         self.release_playback_clients(std::slice::from_ref(&info.id));
-        // Remove from its group.
-        if let Some(g) = self.groups.write().get_mut(&info.group_id) {
-            g.client_ids.retain(|id| id != client_id);
-        }
         self.reconcile_announcement_group(&info.group_id, Utc::now().timestamp_millis());
         // Emit while reconnects are still excluded so an old ClientDeleted
         // event can never arrive after the replacement ClientConnected event.
@@ -1006,6 +1004,9 @@ impl ServerState {
 
     /// Set an operator-assigned display name for a client.
     pub fn set_client_name(&self, client_id: &str, display_name: Option<String>) -> bool {
+        let display_name = display_name
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
         let mut clients = self.clients.write();
         if let Some(c) = clients.get_mut(client_id) {
             c.display_name = display_name.clone();
@@ -1191,34 +1192,42 @@ impl ServerState {
         if group_id == "default" {
             return false;
         }
-        let mut groups = self.groups.write();
-        let mut clients = self.clients.write();
-
-        if let Some(grp) = groups.remove(group_id) {
-            for cid in &grp.client_ids {
-                if let Some(c) = clients.get_mut(cid) {
-                    c.group_id = "default".into();
-                    if let Some(default) = groups.get_mut("default") {
-                        default.client_ids.push(cid.clone());
-                    }
-                }
+        let moved: Vec<String> = {
+            let mut clients = self.clients.write();
+            let mut groups = self.groups.write();
+            if groups.remove(group_id).is_none() {
+                return false;
             }
-            self.events.emit(crate::ws::Event::GroupDeleted {
-                group_id: group_id.into(),
+            let moved: Vec<String> = clients
+                .values_mut()
+                .filter(|client| client.group_id == group_id)
+                .map(|client| {
+                    client.group_id = "default".into();
+                    client.id.clone()
+                })
+                .collect();
+            if let Some(default) = groups.get_mut("default") {
+                default.client_ids.extend(moved.iter().cloned());
+            }
+            moved
+        };
+
+        let now_ms = Utc::now().timestamp_millis();
+        let events = self.announcements.lock().remove_group(group_id, now_ms);
+        self.emit_announcement_events(events);
+        self.reconcile_announcement_group("default", now_ms);
+        // Each member's session switches stream on its own move.
+        for client_id in moved {
+            self.events.emit(crate::ws::Event::ClientGroupChanged {
+                client_id,
+                group_id: "default".into(),
             });
-            let events = self
-                .announcements
-                .lock()
-                .remove_group(group_id, Utc::now().timestamp_millis());
-            self.emit_announcement_events(events);
-            drop(groups);
-            drop(clients);
-            self.reconcile_announcement_group("default", Utc::now().timestamp_millis());
-            self.persist();
-            true
-        } else {
-            false
         }
+        self.events.emit(crate::ws::Event::GroupDeleted {
+            group_id: group_id.into(),
+        });
+        self.persist();
+        true
     }
 
     /// Rename a group.  Returns `false` if the group is not found.
@@ -1926,6 +1935,7 @@ impl ServerState {
         let source = source.into();
         // A restarted stream may play something else.
         self.forget_stream_metadata(&id);
+        let saved = self.saved_streams.lock().get(&id).cloned();
         let mut streams = self.streams.write();
         streams
             .entry(id.clone())
@@ -1943,11 +1953,8 @@ impl ServerState {
             })
             .or_insert_with(|| {
                 // Restore EQ settings if this stream was previously saved.
-                let (eq_bands, eq_enabled) = self
-                    .saved_streams
-                    .iter()
-                    .find(|s| s.id == id)
-                    .map(|s| (s.eq_bands.clone(), s.eq_enabled))
+                let (eq_bands, eq_enabled) = saved
+                    .map(|s| (s.eq_bands, s.eq_enabled))
                     .unwrap_or_default();
 
                 StreamInfo {
@@ -1974,7 +1981,36 @@ impl ServerState {
 
     pub fn unregister_stream(&self, id: &str) {
         self.forget_stream_metadata(id);
-        self.streams.write().remove(id);
+        let removed = self.streams.write().remove(id);
+        if let Some(stream) = removed {
+            self.saved_streams
+                .lock()
+                .insert(stream.id.clone(), stream_settings(&stream));
+        }
+    }
+
+    /// Call once every configured stream is registered, `configured` being
+    /// their IDs in configuration order.
+    ///
+    /// Without a stream called `default`, drop its placeholder and start an
+    /// untouched default group on the first stream that does exist.
+    pub fn finish_stream_registration(&self, configured: &[String]) {
+        let Some(first) = configured.first() else {
+            return;
+        };
+        if configured.iter().any(|id| id == "default") {
+            return;
+        }
+        self.unregister_stream("default");
+        if let Some(group) = self.groups.write().get_mut("default") {
+            if group.stream_id == "default" {
+                group.stream_id = first.clone();
+            }
+        }
+    }
+
+    pub fn stream_status(&self, id: &str) -> Option<StreamStatus> {
+        self.streams.read().get(id).map(|s| s.status.clone())
     }
 
     pub fn all_streams(&self) -> Vec<StreamInfo> {
@@ -2924,5 +2960,149 @@ mod tests {
                 }),
             )]
         );
+    }
+
+    fn saved_group(id: &str, name: &str, stream: &str) -> PersistedGroup {
+        PersistedGroup {
+            id: id.into(),
+            name: name.into(),
+            stream_id: stream.into(),
+        }
+    }
+
+    fn saved_client(id: &str, group: &str) -> PersistedClient {
+        PersistedClient {
+            id: id.into(),
+            hostname: id.into(),
+            display_name: None,
+            volume: 50,
+            muted: false,
+            latency_ms: 0,
+            observability_enabled: false,
+            dsp: None,
+            group_id: group.into(),
+            last_seen: "2020-01-01T00:00:00Z".parse().unwrap(),
+        }
+    }
+
+    fn register(s: &ServerState, id: &str) {
+        s.register_stream(id, None, "pcm", "", "-", 200, false, 10, false, None, false);
+    }
+
+    fn stream_ids(s: &ServerState) -> Vec<String> {
+        s.all_streams().into_iter().map(|s| s.id).collect()
+    }
+
+    #[test]
+    fn deleting_a_group_announces_where_its_members_went() {
+        let s = state();
+        let group = s.create_group("Kitchen", "default");
+        connect(&s, "a");
+        s.set_client_group("a", &group);
+        let mut events = s.events().subscribe();
+
+        assert!(s.delete_group(&group));
+
+        assert_eq!(s.get_client("a").unwrap().group_id, "default");
+        assert_eq!(s.get_group("default").unwrap().client_ids, ["a"]);
+        let moved = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(event, crate::ws::Event::ClientGroupChanged { client_id, group_id }
+                if client_id == "a" && group_id == "default")
+        });
+        assert!(moved, "sessions only change stream on ClientGroupChanged");
+    }
+
+    #[test]
+    fn group_changes_do_not_deadlock_with_group_deletion() {
+        let s = state();
+        connect(&s, "a");
+        let (done, finished) = std::sync::mpsc::channel();
+        for mover in [true, false] {
+            let (s, done) = (s.clone(), done.clone());
+            std::thread::spawn(move || {
+                for _ in 0..3_000 {
+                    let group = s.create_group("g", "default");
+                    if mover {
+                        s.set_client_group("a", &group);
+                    }
+                    s.delete_group(&group);
+                }
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..2 {
+            finished
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("group operations deadlocked");
+        }
+    }
+
+    #[test]
+    fn clients_of_a_missing_group_return_to_the_default_group() {
+        let s = ServerState::new(
+            Arc::new(EventBus::new()),
+            None,
+            vec![saved_client("a", "gone")],
+            vec![],
+        );
+        s.restore_groups(vec![]);
+        assert_eq!(s.get_client("a").unwrap().group_id, "default");
+        assert_eq!(s.client_stream_id("a").as_deref(), Some("default"));
+        connect(&s, "a");
+        assert_eq!(s.get_group("default").unwrap().client_ids, ["a"]);
+    }
+
+    #[test]
+    fn default_group_keeps_its_name_and_stream_across_restarts() {
+        let s = state();
+        s.restore_groups(vec![saved_group("default", "House", "radio")]);
+        let group = s.get_group("default").unwrap();
+        assert_eq!(
+            (group.name.as_str(), group.stream_id.as_str()),
+            ("House", "radio")
+        );
+    }
+
+    #[test]
+    fn unconfigured_streams_are_hidden_but_keep_their_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PersistenceStore::new(dir.path()));
+        let saved = PersistedStream {
+            id: "attic".into(),
+            eq_bands: vec![],
+            eq_enabled: true,
+        };
+        let s = ServerState::new(
+            Arc::new(EventBus::new()),
+            Some(store.clone()),
+            vec![],
+            vec![saved],
+        );
+        register(&s, "radio");
+        s.finish_stream_registration(&["radio".into()]);
+
+        assert_eq!(stream_ids(&s), ["radio"]);
+        assert_eq!(s.get_group("default").unwrap().stream_id, "radio");
+        connect(&s, "a");
+        let streams = store.load().streams;
+        assert!(streams.iter().any(|s| s.id == "attic" && s.eq_enabled));
+    }
+
+    #[test]
+    fn saving_keeps_when_an_absent_client_was_last_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PersistenceStore::new(dir.path()));
+        let absent = saved_client("old", "default");
+        let last_seen = absent.last_seen;
+        let s = ServerState::new(
+            Arc::new(EventBus::new()),
+            Some(store.clone()),
+            vec![absent],
+            vec![],
+        );
+        connect(&s, "new");
+        let clients = store.load().clients;
+        let old = clients.iter().find(|c| c.id == "old").unwrap();
+        assert_eq!(old.last_seen, last_seen);
     }
 }

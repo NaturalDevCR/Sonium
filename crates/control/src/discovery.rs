@@ -151,14 +151,10 @@ pub struct ScanResult {
 /// TCP connection to `port` (default `1710`).  Returns all reachable hosts.
 ///
 /// `concurrency` controls how many probes run simultaneously (default: 64).
-pub async fn scan_subnet(cidr: &str, port: u16, concurrency: usize) -> Vec<ScanResult> {
-    let hosts = match parse_cidr_hosts(cidr) {
-        Some(h) => h,
-        None => {
-            warn!("Invalid CIDR: {cidr}");
-            return vec![];
-        }
-    };
+///
+/// Returns `None` if `cidr` is malformed or covers more than a /16.
+pub async fn scan_subnet(cidr: &str, port: u16, concurrency: usize) -> Option<Vec<ScanResult>> {
+    let hosts = parse_cidr_hosts(cidr)?;
 
     info!(cidr, hosts = hosts.len(), port, "Starting subnet scan");
 
@@ -192,7 +188,7 @@ pub async fn scan_subnet(cidr: &str, port: u16, concurrency: usize) -> Vec<ScanR
         }
     }
     info!(found = results.len(), "Subnet scan complete");
-    results
+    Some(results)
 }
 
 /// Best-effort current IPv4 `/24` subnet for UI defaults.
@@ -220,22 +216,21 @@ fn parse_cidr_hosts(cidr: &str) -> Option<Vec<Ipv4Addr>> {
         return None;
     }
 
-    let mask = if prefix == 0 {
-        0u32
-    } else {
-        !((1u32 << (32 - prefix)) - 1)
-    };
-    let network = u32::from(base) & mask;
-    let broadcast = network | !mask;
-    let host_count = broadcast - network + 1;
-
     // Limit to /16 to avoid accidental huge scans
-    if host_count > 65536 {
+    if prefix < 16 {
         return None;
     }
 
-    let hosts = (network + 1..broadcast).map(Ipv4Addr::from).collect();
-    Some(hosts)
+    let host_mask = u32::MAX.checked_shr(u32::from(prefix)).unwrap_or(0);
+    let first = u32::from(base) & !host_mask;
+    let last = first | host_mask;
+    // A /31 or /32 has no network and broadcast address to leave out.
+    let hosts = if prefix >= 31 {
+        first..=last
+    } else {
+        first + 1..=last - 1
+    };
+    Some(hosts.map(Ipv4Addr::from).collect())
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
@@ -264,6 +259,14 @@ mod tests {
     fn parse_cidr_slash16_allowed() {
         let hosts = parse_cidr_hosts("10.0.0.0/16").unwrap();
         assert_eq!(hosts.len(), 65534);
+    }
+
+    #[test]
+    fn parse_cidr_covers_single_hosts_and_refuses_everything() {
+        let single = parse_cidr_hosts("10.0.0.7/32").unwrap();
+        assert_eq!(single, [Ipv4Addr::new(10, 0, 0, 7)]);
+        assert_eq!(parse_cidr_hosts("255.255.255.254/31").unwrap().len(), 2);
+        assert!(parse_cidr_hosts("0.0.0.0/0").is_none());
     }
 
     #[test]

@@ -74,7 +74,11 @@ fn facts(backups: &BackupStore, loaded: Option<&str>) -> ServerFacts {
         |text: Option<&str>| toml::from_str::<toml::Table>(text.unwrap_or_default()).ok();
     ServerFacts {
         free_bytes: free_space(backups.directory()),
-        log_bytes: std::fs::metadata(backups.directory().join("sonium.log")).map_or(0, |m| m.len()),
+        log_bytes: ["sonium.log", "sonium.log.1"]
+            .iter()
+            .filter_map(|name| std::fs::metadata(backups.directory().join(name)).ok())
+            .map(|m| m.len())
+            .sum(),
         restart_pending: settings(on_disk.as_deref()) != settings(loaded),
         last_restore: backups.restore_status().last,
     }

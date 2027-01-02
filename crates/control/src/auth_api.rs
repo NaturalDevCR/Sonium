@@ -110,6 +110,26 @@ fn require_admin(user: &AuthUser) -> Result<(), Response> {
     }
 }
 
+/// Run password hashing, which is slow by design, away from the async workers
+/// that also serve audio.
+async fn hashing<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn require_credentials(username: Option<&str>, password: Option<&str>) -> Result<(), Response> {
+    if username.is_some_and(|name| name.trim().is_empty()) {
+        return Err((StatusCode::BAD_REQUEST, "username must not be empty").into_response());
+    }
+    if password.is_some_and(str::is_empty) {
+        return Err((StatusCode::BAD_REQUEST, "password must not be empty").into_response());
+    }
+    Ok(())
+}
+
 // ── Handlers ──────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -139,7 +159,12 @@ struct TokenResponse {
 }
 
 async fn login(State(store): State<AuthState>, Json(body): Json<LoginBody>) -> Response {
-    if let Some(user) = store.authenticate(&body.username, &body.password) {
+    let LoginBody { username, password } = body;
+    let (user, username) = {
+        let store = store.clone();
+        hashing(move || (store.authenticate(&username, &password), username)).await
+    };
+    if let Some(user) = user {
         let token = store.create_token(&user, 24);
 
         info!("User logged in: {} ({})", user.username, user.role);
@@ -155,7 +180,7 @@ async fn login(State(store): State<AuthState>, Json(body): Json<LoginBody>) -> R
         })
         .into_response()
     } else {
-        warn!("Failed login attempt for username: '{}'", body.username);
+        warn!("Failed login attempt for username: '{username}'");
         (StatusCode::UNAUTHORIZED, "invalid credentials").into_response()
     }
 }
@@ -170,10 +195,22 @@ async fn setup(State(store): State<AuthState>, Json(body): Json<SetupBody>) -> R
     if !store.is_setup_needed() {
         return (StatusCode::CONFLICT, "already initialized").into_response();
     }
-    match store.create_user(&body.username, &body.password, Role::Admin) {
-        Ok(Some(user)) => {
-            let full_user = store.authenticate(&body.username, &body.password).unwrap();
-            let token = store.create_token(&full_user, 24);
+    if let Err(e) = require_credentials(Some(&body.username), Some(&body.password)) {
+        return e;
+    }
+    let created = {
+        let store = store.clone();
+        hashing(move || {
+            let created = store.create_user(&body.username, &body.password, Role::Admin)?;
+            let token = store
+                .authenticate(&body.username, &body.password)
+                .map(|user| store.create_token(&user, 24));
+            anyhow::Ok(created.zip(token))
+        })
+        .await
+    };
+    match created {
+        Ok(Some((user, token))) => {
             (StatusCode::CREATED, Json(TokenResponse { token, user })).into_response()
         }
         Ok(None) => (StatusCode::CONFLICT, "username taken").into_response(),
@@ -234,7 +271,12 @@ async fn create_user(
     if let Err(e) = require_admin(&caller) {
         return e;
     }
-    match store.create_user(&body.username, &body.password, body.role) {
+    if let Err(e) = require_credentials(Some(&body.username), Some(&body.password)) {
+        return e;
+    }
+    let created =
+        hashing(move || store.create_user(&body.username, &body.password, body.role)).await;
+    match created {
         Ok(Some(u)) => (StatusCode::CREATED, Json(u)).into_response(),
         Ok(None) => (StatusCode::CONFLICT, "username already taken").into_response(),
         Err(error) => {
@@ -268,8 +310,20 @@ async fn update_user(
         return (StatusCode::FORBIDDEN, "role change requires admin").into_response();
     }
 
-    match store.update_user(&id, body.role, body.password.as_deref()) {
+    if let Err(e) = require_credentials(None, body.password.as_deref()) {
+        return e;
+    }
+    let updated = {
+        let (store, id) = (store.clone(), id.clone());
+        hashing(move || store.update_user(&id, body.role, body.password.as_deref())).await
+    };
+    match updated {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) if store.get_user(&id).is_some() => (
+            StatusCode::CONFLICT,
+            "the last admin must keep the admin role",
+        )
+            .into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "user not found").into_response(),
         Err(error) => {
             warn!("Failed to persist updated user: {error}");

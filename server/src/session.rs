@@ -486,6 +486,9 @@ async fn session_loop(
     } = ctx;
     let client_id = client_id.as_str();
 
+    // Subscribed before reading any state, so that no change falls in between.
+    let mut events_rx = state.events().subscribe();
+
     // Resolve initial stream subscription.
     let mut stream_id = state
         .client_stream_id(client_id)
@@ -507,10 +510,13 @@ async fn session_loop(
     // We must send these before spawning the writer so they arrive
     // before we start sending audio — but the writer task hasn't started
     // yet, so we queue them.
+    let mut headers = CodecHeaders {
+        ordered_tx: None,
+        ctrl_tx: ctrl_tx.clone(),
+        sent: None,
+    };
     if let Some(b) = &bc {
-        if let Some(hdr) = b.codec_header() {
-            queue_control_frame(&ctrl_tx, hdr.to_vec())?;
-        }
+        headers.send_for(b)?;
     }
 
     let mut buffer = SessionBuffer::new(bc.as_ref().map(|b| b.buffer.clone()), &cfg);
@@ -616,7 +622,6 @@ async fn session_loop(
     let mut last_forwarded_ts: Option<i64> = None;
     // After a seamless switch: drop every chunk at or before this timestamp.
     let mut drop_through_ts: Option<i64> = None;
-    let mut events_rx = state.events().subscribe();
     let mut announcement_rx = state.subscribe_announcement_controls();
     let mut announcement_queue = AnnouncementControlQueue::new(ctrl_tx.clone());
     if let Some(control) = state.pending_announcement_control(&group_id) {
@@ -643,6 +648,9 @@ async fn session_loop(
     // server offset, which is what keeps a group in sync.
 
     // ── Spawn the dedicated writer task ──────────────────────────────
+    if udp_media.is_none() {
+        headers.ordered_tx = Some(audio_tx.clone());
+    }
     let audio_write_task = if let Some(media) = udp_media {
         // For UDP transports (RTP or ARQ): audio goes through the UDP sender,
         // control through TCP writer.
@@ -724,6 +732,47 @@ async fn session_loop(
     };
     let (audio_write_task, control_write_task) = audio_write_task;
 
+    // Move to whatever the client should be hearing now and push the settings
+    // that go with it.
+    macro_rules! resync {
+        () => {
+            if let Err(error) = media_switch(
+                &state,
+                client_id,
+                &ctrl_tx,
+                &mut headers,
+                &registry,
+                &mut audio_rx,
+                &mut stream_id,
+                &mut bc,
+                &mut buffer,
+                &cfg,
+                &effective_mode,
+                server_udp_port,
+                &mut shadow_rx,
+                &mut last_forwarded_ts,
+                &mut drop_through_ts,
+            ) {
+                break Err(error);
+            }
+        };
+    }
+    // Follow the client into another group, replaying its pending announcement.
+    macro_rules! enter_group {
+        ($new_group:expr) => {{
+            let new_group: String = $new_group;
+            let pending = state.pending_announcement_control(&new_group);
+            if announcement_queue
+                .reconcile_group_change(&group_id, &new_group, pending.as_ref())
+                .is_err()
+            {
+                warn!(%peer, "Announcement control queue saturated during group change; disconnecting slow client");
+                break Err(anyhow::anyhow!("announcement control queue saturated"));
+            }
+            group_id = new_group;
+        }};
+    }
+
     let result = loop {
         tokio::select! {
             biased;
@@ -732,6 +781,13 @@ async fn session_loop(
             frame = recv_audio(&mut audio_rx) => {
                 match frame {
                     Ok(f) => {
+                        if bc.as_ref().is_some_and(|b| headers.outdated(b)) {
+                            // The stream changed codec. Start over with its new
+                            // header, without the frames queued until then.
+                            stream_id.clear();
+                            resync!();
+                            continue;
+                        }
                         if let Some(ts) = wire_chunk_timestamp_us(&f.wire_bytes) {
                             if let Some(through) = drop_through_ts {
                                 if ts <= through {
@@ -758,9 +814,7 @@ async fn session_loop(
 
             // ── The stream's buffer moved: every client follows ───────────
             _ = buffer.changed() => {
-                if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                    break Err(error);
-                }
+                resync!();
                 debug!(%peer, stream = %stream_id, buffer_ms = buffer.ms(), "Auto buffer adjusted");
             }
 
@@ -830,44 +884,41 @@ async fn session_loop(
                     Ok(Event::ClientGroupChanged { client_id: cid, group_id: new_gid })
                         if cid == client_id =>
                     {
-                        let old_group_id = group_id.clone();
-                        let pending = state.pending_announcement_control(&new_gid);
-                        if announcement_queue
-                            .reconcile_group_change(
-                                &old_group_id,
-                                &new_gid,
-                                pending.as_ref(),
-                            )
-                            .is_err()
-                        {
-                            warn!(%peer, "Announcement control queue saturated during group change; disconnecting slow client");
-                            break Err(anyhow::anyhow!("announcement control queue saturated"));
-                        }
-                        group_id = new_gid.clone();
+                        enter_group!(new_gid);
                         // Follow the new group's stream (or an active media override).
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                            break Err(error);
-                        }
+                        resync!();
                     }
 
                     Ok(Event::GroupStreamChanged { group_id: gid, .. })
                         if gid == group_id =>
                     {
                         // An active media override keeps priority over the group stream.
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                            break Err(error);
-                        }
+                        resync!();
                     }
 
                     Ok(Event::StreamRestarted { stream_id: sid })
                         if sid == stream_id =>
                     {
-                        // The stream we are listening to was restarted (e.g. config
-                        // reload). Forget it, so that switching subscribes again.
-                        stream_id.clear();
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                            break Err(error);
+                        // Forget the stream, so that switching subscribes again,
+                        // unless its first new frame has already done that.
+                        let current = lookup(&registry, &sid);
+                        let up_to_date = bc.as_ref().zip(current.as_ref()).is_some_and(
+                            |(ours, current)| {
+                                Arc::ptr_eq(ours, current) && !headers.outdated(ours)
+                            },
+                        );
+                        if !up_to_date {
+                            stream_id.clear();
+                            resync!();
                         }
+                    }
+
+                    Ok(Event::StreamRestarted { stream_id: sid })
+                        if shadow_rx.as_ref().is_some_and(|(music, _)| *music == sid) =>
+                    {
+                        // The music under an announcement restarted. Forget its
+                        // receiver, so that returning to it sends a new header.
+                        shadow_rx = None;
                     }
 
                     Ok(Event::StreamRemoved { stream_id: sid })
@@ -879,13 +930,14 @@ async fn session_loop(
                         bc = None;
                     }
 
-                    Ok(Event::VolumeChanged { client_id: cid, .. } | Event::LatencyChanged { client_id: cid, .. })
-                        if cid == client_id =>
-                    {
-                        if let Err(error) = push_settings(&ctrl_tx, current_settings(&state, client_id, &stream_id, &buffer, &cfg, &effective_mode, server_udp_port)) {
-                            break Err(error);
-                        }
-                        debug!(%peer, "Volume or latency pushed to client");
+                    // Settings are read back from the state rather than the event,
+                    // because an announcement may override some of them.
+                    Ok(
+                        Event::VolumeChanged { client_id: cid, .. }
+                        | Event::LatencyChanged { client_id: cid, .. },
+                    ) if cid == client_id => {
+                        resync!();
+                        debug!(%peer, "Client settings pushed");
                     }
 
                     // Also emitted for the client's own reports, which change nothing here.
@@ -893,9 +945,7 @@ async fn session_loop(
                         if cid == client_id && dsp.config().map(|c| c.revision) != dsp_revision =>
                     {
                         dsp_revision = dsp.config().map(|c| c.revision);
-                        if let Err(error) = push_settings(&ctrl_tx, current_settings(&state, client_id, &stream_id, &buffer, &cfg, &effective_mode, server_udp_port)) {
-                            break Err(error);
-                        }
+                        resync!();
                         debug!(%peer, ?dsp_revision, "Speaker processing pushed to client");
                     }
 
@@ -905,53 +955,45 @@ async fn session_loop(
                         buffer.settle();
                     }
 
-                    Ok(Event::ClientObservabilityChanged { client_id: cid, enabled })
-                        if cid == client_id =>
-                    {
-                        debug!(%peer, enabled, "Observability updated server-side");
-                    }
-
                     Ok(Event::StreamEqChanged { stream_id: sid, .. })
-                        if sid == stream_id || state.duck_stream_base(&stream_id).as_deref() == Some(sid.as_str()) =>
+                        if sid == stream_id
+                            || state.duck_stream_base(&stream_id).as_deref() == Some(&*sid) =>
                     {
-                        if let Err(error) = push_settings(&ctrl_tx, current_settings(&state, client_id, &stream_id, &buffer, &cfg, &effective_mode, server_udp_port)) {
-                            break Err(error);
-                        }
+                        resync!();
                         debug!(%peer, stream_id, "Stream EQ settings pushed to client");
                     }
 
                     Ok(Event::MediaStarted { media })
                         if media.client_ids.iter().any(|c| c == client_id) =>
                     {
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                            break Err(error);
-                        }
+                        resync!();
                     }
 
                     Ok(Event::MediaFinished { client_ids, .. })
                         if client_ids.iter().any(|c| c == client_id) =>
                     {
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                            break Err(error);
-                        }
+                        resync!();
                     }
 
                     Ok(Event::ClientPlaybackChanged { client_id: cid, .. })
                         if cid == client_id =>
                     {
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                            break Err(error);
-                        }
+                        resync!();
                     }
 
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!(%peer, dropped = n, "Event bus lagged");
-                        // Events may have been missed: resynchronise the stream.
-                        // Also repeats the settings, whatever was missed.
-                        dsp_revision = state.get_client(client_id).and_then(|c| c.dsp.config()).map(|c| c.revision);
-                        if let Err(error) = media_switch(&state, client_id, &ctrl_tx, &registry, &mut audio_rx, &mut stream_id, &mut bc, &mut buffer, &cfg, &effective_mode, server_udp_port, &mut shadow_rx, &mut last_forwarded_ts, &mut drop_through_ts) {
-                            break Err(error);
+                        // Any of the events above may have been missed.
+                        if let Some(current) = state.get_client(client_id).map(|c| c.group_id) {
+                            if current != group_id {
+                                enter_group!(current);
+                            }
                         }
+                        // Including a restart with another codec, so start afresh.
+                        stream_id.clear();
+                        shadow_rx = None;
+                        dsp_revision = state.get_client(client_id).and_then(|c| c.dsp.config()).map(|c| c.revision);
+                        resync!();
                     }
                     _ => {}
                 }
@@ -980,6 +1022,7 @@ fn media_switch(
     state: &Arc<ServerState>,
     client_id: &str,
     ctrl_tx: &mpsc::Sender<Vec<u8>>,
+    headers: &mut CodecHeaders,
     registry: &Arc<BroadcasterRegistry>,
     audio_rx: &mut Option<broadcast::Receiver<AudioFrame>>,
     stream_id: &mut String,
@@ -1028,7 +1071,7 @@ fn media_switch(
         *shadow = None;
         *last_ts = None;
         *drop_through = None;
-        switch_stream(ctrl_tx, registry, audio_rx, stream_id, bc, &target)?;
+        switch_stream(headers, registry, audio_rx, stream_id, bc, &target)?;
     }
     buffer.follow(bc.as_ref().map(|b| b.buffer.clone()));
 
@@ -1060,9 +1103,39 @@ fn already_forwarded(last_ts: Option<i64>, ts: i64) -> bool {
     matches!(last_ts, Some(last) if ts <= last && last - ts < 2_000_000)
 }
 
+/// Tells the client how to decode the audio that follows.
+struct CodecHeaders {
+    /// The audio queue, when it shares the TCP connection: the writer sends
+    /// audio before control frames, so a header has to queue up with the audio.
+    ordered_tx: Option<mpsc::Sender<bytes::Bytes>>,
+    ctrl_tx: mpsc::Sender<Vec<u8>>,
+    /// The header that the client has.
+    sent: Option<bytes::Bytes>,
+}
+
+impl CodecHeaders {
+    fn send_for(&mut self, bc: &crate::broadcaster::Broadcaster) -> anyhow::Result<()> {
+        self.sent = bc.codec_header();
+        let Some(header) = &self.sent else {
+            return Ok(());
+        };
+        match &self.ordered_tx {
+            Some(tx) => tx
+                .try_send(header.clone())
+                .map_err(|e| anyhow::anyhow!("cannot queue the codec header: {e}")),
+            None => queue_control_frame(&self.ctrl_tx, header.to_vec()).map(|_| ()),
+        }
+    }
+
+    /// Whether the frames of `bc` now need another header than the client has.
+    fn outdated(&self, bc: &crate::broadcaster::Broadcaster) -> bool {
+        bc.codec_header() != self.sent
+    }
+}
+
 /// Re-subscribe to a different stream broadcaster and notify the client.
 fn switch_stream(
-    ctrl_tx: &mpsc::Sender<Vec<u8>>,
+    headers: &mut CodecHeaders,
     registry: &Arc<BroadcasterRegistry>,
     audio_rx: &mut Option<broadcast::Receiver<AudioFrame>>,
     stream_id: &mut String,
@@ -1079,9 +1152,7 @@ fn switch_stream(
     let new_bc = lookup(registry, new_sid);
     if let Some(bc) = &new_bc {
         // Send the new stream's CodecHeader so the client re-initialises its decoder.
-        if let Some(hdr) = bc.codec_header() {
-            queue_control_frame(ctrl_tx, hdr.to_vec())?;
-        }
+        headers.send_for(bc)?;
         *audio_rx = Some(bc.subscribe());
     } else {
         *audio_rx = None;
@@ -1830,6 +1901,115 @@ mod tests {
             ClientSessionPermit::try_acquire(capacity).is_ok(),
             "dropping a session permit must release capacity for the next client"
         );
+    }
+
+    /// Decoding a frame with the previous codec is audible as noise.
+    #[tokio::test]
+    async fn a_new_codec_header_arrives_before_the_frames_that_need_it() {
+        use sonium_protocol::messages::WireChunk;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_stream, peer) = listener.accept().await.unwrap();
+        let state = Arc::new(ServerState::new(
+            Arc::new(sonium_control::EventBus::new()),
+            None,
+            vec![],
+            vec![],
+        ));
+        state
+            .try_client_connected("kitchen", "h", "Sonium", "linux", "x", peer, 4)
+            .unwrap();
+        let group = state.get_client("kitchen").unwrap().group_id;
+        let registry = crate::broadcaster::new_registry();
+        let music = Arc::new(crate::broadcaster::Broadcaster::new("music", 1_000));
+        let header = |codec: &str| {
+            bytes::Bytes::from(
+                Message::CodecHeader(sonium_protocol::messages::CodecHeader::new(codec, vec![]))
+                    .encode(),
+            )
+        };
+        music.set_codec_header(header("opus"));
+        state.register_stream(
+            "music",
+            None,
+            "pcm",
+            "48000:16:2",
+            "test",
+            1_000,
+            true,
+            20,
+            false,
+            None,
+            false,
+        );
+        crate::broadcaster::register(&registry, music.clone());
+        assert!(state.set_group_stream(&group, "music"));
+        let (reader, writer) = server_stream.into_split();
+        let session = tokio::spawn(session_loop(
+            reader,
+            writer,
+            peer,
+            SessionLoopContext {
+                registry,
+                cfg: ServerConfig::default(),
+                state: state.clone(),
+                client_id: "kitchen".into(),
+                session_generation: 1,
+                udp_socket: None,
+                hello_udp_port: 0,
+                nack_router: crate::nack_router::NackRouter::new(),
+            },
+        ));
+        let mut next = async || {
+            timeout(Duration::from_secs(2), read_message(&mut client))
+                .await
+                .expect("the server sent nothing")
+                .unwrap()
+        };
+        let chunk = |ts_us: i64, audio: u8| {
+            bytes::Bytes::from(
+                Message::WireChunk(WireChunk::new(
+                    Timestamp::from_micros(ts_us),
+                    vec![audio; 4],
+                ))
+                .encode(),
+            )
+        };
+        assert!(matches!(next().await, Message::CodecHeader(h) if h.codec == "opus"));
+        assert!(matches!(next().await, Message::ServerSettings(_)));
+        while music.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        music.publish(chunk(1_000_000, 1));
+        assert!(matches!(next().await, Message::WireChunk(_)));
+
+        // What a meta stream does when it falls back to another codec.
+        music.set_codec_header(header("flac"));
+        state.events().emit(Event::StreamRestarted {
+            stream_id: "music".into(),
+        });
+        music.publish(chunk(1_020_000, 2));
+        let mut received = Vec::new();
+        for n in 0..5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            music.publish(chunk(1_040_000 + n * 20_000, 2));
+        }
+        while !matches!(received.last(), Some(Message::WireChunk(_))) {
+            received.push(next().await);
+        }
+        let headers: Vec<_> = received
+            .iter()
+            .filter_map(|m| match m {
+                Message::CodecHeader(h) => Some(h.codec.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, ["flac"]);
+        session.abort();
     }
 
     /// Moving a client to another stream must tell it the new buffer, or it

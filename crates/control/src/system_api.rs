@@ -551,35 +551,43 @@ fn parse_since(raw: &str) -> Result<DateTime<Local>, String> {
         return Ok(dt.with_timezone(&Local));
     }
 
-    let (amount, unit) = raw.split_at(raw.len().saturating_sub(1));
-    let amount: i64 = amount.parse().map_err(|_| {
-        "since must be all, an RFC3339 timestamp, or a duration like 2h, 30m, 1d".to_owned()
-    })?;
+    let invalid =
+        || "since must be all, an RFC3339 timestamp, or a duration like 2h, 30m, 1d".to_owned();
+    let unit = raw.chars().next_back().ok_or_else(invalid)?;
+    let amount = raw.strip_suffix(unit).ok_or_else(invalid)?;
+    let amount: i64 = amount.parse().map_err(|_| invalid())?;
 
     let duration = match unit {
-        "m" => chrono::Duration::minutes(amount),
-        "h" => chrono::Duration::hours(amount),
-        "d" => chrono::Duration::days(amount),
+        'm' => chrono::Duration::try_minutes(amount),
+        'h' => chrono::Duration::try_hours(amount),
+        'd' => chrono::Duration::try_days(amount),
         _ => return Err("since duration must end in m, h, or d".to_owned()),
     };
 
-    Ok(Local::now() - duration)
+    duration
+        .and_then(|duration| Local::now().checked_sub_signed(duration))
+        .ok_or_else(|| "since duration is too long".to_owned())
 }
 
 async fn read_log_file(path: &str, window: LogWindow) -> std::io::Result<String> {
-    let content = tokio::fs::read_to_string(path).await?;
-    let filtered = if let Some(since) = window.since {
-        filter_lines_since(&content, since)
-    } else {
-        content.lines().map(str::to_owned).collect()
+    let select = |content: &[u8]| -> Vec<String> {
+        let content = String::from_utf8_lossy(content);
+        match window.since {
+            Some(since) => filter_lines_since(&content, since),
+            None => content.lines().map(str::to_owned).collect(),
+        }
     };
-    let mut tail = filtered
-        .into_iter()
-        .rev()
-        .take(window.limit)
-        .collect::<Vec<_>>();
-    tail.reverse();
-    Ok(tail.join("\n"))
+    let mut lines = select(&tokio::fs::read(path).await?);
+    if lines.len() < window.limit {
+        // The log started over recently: continue in the previous file.
+        if let Ok(previous) = tokio::fs::read(format!("{path}.1")).await {
+            let mut all = select(&previous);
+            all.append(&mut lines);
+            lines = all;
+        }
+    }
+    let skip = lines.len().saturating_sub(window.limit);
+    Ok(lines.split_off(skip).join("\n"))
 }
 
 fn filter_lines_since(content: &str, since: DateTime<Local>) -> Vec<String> {
@@ -602,4 +610,33 @@ fn parse_log_line_time(line: &str) -> Option<DateTime<Local>> {
     DateTime::parse_from_rfc3339(first)
         .ok()
         .map(|dt| dt.with_timezone(&Local))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_rejects_odd_input_without_panicking() {
+        assert!(parse_since("2h").is_ok());
+        assert!(parse_since("2026-01-01T00:00:00Z").is_ok());
+        for raw in ["", "h", "5é", "5x", "9223372036854775807d", "100000000000d"] {
+            assert!(parse_since(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_continue_in_the_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sonium.log");
+        std::fs::write(dir.path().join("sonium.log.1"), b"a\nb\xff\n").unwrap();
+        std::fs::write(&path, "c\n").unwrap();
+        let window = |limit| LogWindow { since: None, limit };
+        let path = path.to_str().unwrap();
+        assert_eq!(
+            read_log_file(path, window(2)).await.unwrap(),
+            "b\u{fffd}\nc"
+        );
+        assert_eq!(read_log_file(path, window(1)).await.unwrap(), "c");
+    }
 }

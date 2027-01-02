@@ -83,23 +83,49 @@ async fn spa_handler(uri: Uri) -> Response {
     }
     let path = if path.is_empty() { "index.html" } else { path };
 
-    match WebAssets::get(path) {
-        Some(file) => {
-            let mime = mime_guess::from_path(path)
-                .first_or_octet_stream()
-                .to_string();
-            ([(header::CONTENT_TYPE, mime)], file.data).into_response()
-        }
-        None => {
-            // SPA fallback — Vue Router handles client-side routing.
-            match WebAssets::get("index.html") {
-                Some(index) => (
-                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                    index.data,
-                )
-                    .into_response(),
-                None => (StatusCode::NOT_FOUND, "index.html not found").into_response(),
-            }
-        }
+    // Everything under assets/ has a content hash in its name.
+    let hashed = path.starts_with("assets/");
+    let (name, file) = match WebAssets::get(path) {
+        Some(file) => (path, file),
+        // A file of another version: answering with the page below would make
+        // the browser cache it as a script.
+        None if hashed => return (StatusCode::NOT_FOUND, "asset not found").into_response(),
+        // SPA fallback — Vue Router handles client-side routing.
+        None => match WebAssets::get("index.html") {
+            Some(index) => ("index.html", index),
+            None => return (StatusCode::NOT_FOUND, "index.html not found").into_response(),
+        },
+    };
+    let mime = mime_guess::from_path(name)
+        .first_or_octet_stream()
+        .to_string();
+    let cache = if hashed {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, cache.to_owned()),
+        ],
+        file.data,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pages_fall_back_to_the_app_but_missing_assets_do_not() {
+        let missing = spa_handler(Uri::from_static("/assets/old-build.js")).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let page = spa_handler(Uri::from_static("/admin/streams")).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.headers()[header::CONTENT_TYPE], "text/html");
+        assert_eq!(page.headers()[header::CACHE_CONTROL], "no-cache");
     }
 }

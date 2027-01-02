@@ -1154,3 +1154,34 @@ async fn a_websocket_gets_the_meters_it_asks_for_when_they_are_heard() {
     drop(ws);
     until(|| !state.meters().is_watched("porch")).await;
 }
+
+#[tokio::test]
+async fn create_group_rejects_unknown_streams_and_empty_names() {
+    for (body, status) in [
+        (
+            json!({"name": "Kitchen", "stream_id": "nope"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"name": "  ", "stream_id": ""}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (app, token) = make_app();
+        let res = app
+            .oneshot(post_json("/groups", body, &token))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn scan_rejects_a_bad_range() {
+    for cidr in ["nonsense", "0.0.0.0/0"] {
+        let (app, token) = make_app();
+        let path = format!("/discover/scan?cidr={cidr}&port=1710");
+        let res = app.oneshot(get(&path, &token)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+}

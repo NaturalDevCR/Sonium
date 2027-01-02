@@ -458,6 +458,9 @@ async fn connect_and_run(
                             None
                         };
 
+                        // Close the old output first: a device without software mixing
+                        // can only be opened once.
+                        drop(player.take());
                         let p   = Player::new(fmt, cfg.device.as_deref(), playback.clone(), duck_gain.clone())?;
                         let mut buf = SyncBuffer::new(fmt);
                         let target_buffer_ms =

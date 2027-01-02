@@ -29,6 +29,14 @@ export function load(d: Data, clients: Client[], groups: Group[], streams: Strea
   d.playbacks = Object.fromEntries(streams.filter((s) => s.temporary).map((s) => [s.id, s]))
 }
 
+function moveTo(d: Data, client: string, group: string) {
+  for (const g of d.groups) {
+    const listed = g.client_ids.includes(client)
+    if (g.id === group && !listed) g.client_ids.push(client)
+    else if (g.id !== group && listed) g.client_ids = g.client_ids.filter((id) => id !== client)
+  }
+}
+
 export function apply(d: Data, e: Event) {
   const client = 'client_id' in e ? d.clients.find((c) => c.id === e.client_id) : undefined
   const group = 'group_id' in e ? d.groups.find((g) => g.id === e.group_id) : undefined
@@ -41,6 +49,8 @@ export function apply(d: Data, e: Event) {
       const i = d.clients.findIndex((c) => c.id === e.client.id)
       if (i < 0) d.clients.push(e.client)
       else d.clients[i] = e.client
+      // A new speaker, or one that came back to another zone.
+      moveTo(d, e.client.id, e.client.group_id)
       break
     }
     case 'client_disconnected':
@@ -66,10 +76,7 @@ export function apply(d: Data, e: Event) {
       break
     case 'client_group_changed':
       if (client) client.group_id = e.group_id
-      for (const g of d.groups) {
-        g.client_ids = g.client_ids.filter((id) => id !== e.client_id)
-        if (g.id === e.group_id) g.client_ids.push(e.client_id)
-      }
+      moveTo(d, e.client_id, e.group_id)
       break
     case 'client_playback_changed':
       if (client) client.playback_id = e.playback_id

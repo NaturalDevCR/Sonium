@@ -369,12 +369,20 @@ struct CreateGroupResponse {
     id: String,
 }
 
-async fn post_group(
-    State(s): State<AppState>,
-    Json(body): Json<CreateGroupBody>,
-) -> impl IntoResponse {
-    let id = s.create_group(body.name, body.stream_id);
-    (StatusCode::CREATED, Json(CreateGroupResponse { id }))
+async fn post_group(State(s): State<AppState>, Json(body): Json<CreateGroupBody>) -> Response {
+    let Some(name) = group_name(&body.name) else {
+        return (StatusCode::BAD_REQUEST, "group name must not be empty").into_response();
+    };
+    // A group may start without a stream.
+    if !body.stream_id.is_empty() && s.stream_status(&body.stream_id).is_none() {
+        return (StatusCode::NOT_FOUND, "stream not found").into_response();
+    }
+    let id = s.create_group(name, body.stream_id);
+    (StatusCode::CREATED, Json(CreateGroupResponse { id })).into_response()
+}
+
+fn group_name(name: &str) -> Option<&str> {
+    Some(name.trim()).filter(|name| !name.is_empty())
 }
 
 async fn delete_group(State(s): State<AppState>, Path(id): Path<String>) -> Response {
@@ -395,7 +403,10 @@ async fn patch_group(
     Path(id): Path<String>,
     Json(body): Json<RenameGroupBody>,
 ) -> Response {
-    if s.rename_group(&id, body.name) {
+    let Some(name) = group_name(&body.name) else {
+        return (StatusCode::BAD_REQUEST, "group name must not be empty").into_response();
+    };
+    if s.rename_group(&id, name) {
         StatusCode::NO_CONTENT.into_response()
     } else {
         (StatusCode::NOT_FOUND, "group not found").into_response()
@@ -432,9 +443,15 @@ fn default_scan_port() -> u16 {
     1710
 }
 
-async fn get_discover_scan(Query(q): Query<ScanQuery>) -> impl IntoResponse {
-    let results = crate::discovery::scan_subnet(&q.cidr, q.port, 64).await;
-    Json(results)
+async fn get_discover_scan(Query(q): Query<ScanQuery>) -> Response {
+    match crate::discovery::scan_subnet(&q.cidr, q.port, 64).await {
+        Some(results) => Json(results).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            "cidr must be an IPv4 range like 192.168.1.0/24, no larger than /16",
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Serialize)]
@@ -936,7 +953,11 @@ async fn handle_ws(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("WS client lagged, dropped {n} events");
+                        // It would show outdated state from here on. Clients
+                        // reload everything when they reconnect.
+                        tracing::warn!("WS client lagged, dropped {n} events; closing");
+                        let _ = socket.close().await;
+                        break;
                     }
                     Err(_) => break,
                 }

@@ -36,9 +36,9 @@ test('events change what they name', () => {
     ['b', 'disconnected', 50, false, 'g'],
     ['c', 'connected', 50, false, 'g'],
   ])
-  expect(d.groups.map((g) => g.client_ids)).toEqual([['b'], ['a']])
+  expect(d.groups.map((g) => g.client_ids)).toEqual([['b', 'c'], ['a']])
   apply(d, { type: 'client_deleted', client_id: 'b' })
-  expect(d.groups[0]!.client_ids).toEqual([])
+  expect(d.groups[0]!.client_ids).toEqual(['c'])
 })
 
 test('a report of the processing goes to its speaker', () => {
